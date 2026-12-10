@@ -14,6 +14,27 @@ matching login card).
 
 ![MosLog icon](icon.png)
 
+## Screenshots
+
+Dark mode (Midnight Teal), shown with demo data.
+
+**Log search** — query syntax, stream filters, ingest stats, event-volume
+chart, event list and parsed event detail.
+
+![MosLog log search in dark mode with demo data](docs/screenshots/search-dark.png)
+
+**Alerts** — open alerts and configurable alert rules.
+
+![MosLog alerts and alert rules in dark mode with demo data](docs/screenshots/alerts-dark.png)
+
+**Dashboards** — top sources and programs, severities and streams.
+
+![MosLog dashboards in dark mode with demo data](docs/screenshots/dashboards-dark.png)
+
+**Parsers** — built-in parsers and the fields each one extracts.
+
+![MosLog parsers in dark mode](docs/screenshots/parsers-dark.png)
+
 ## Features
 
 - Real **rsyslog** collector receiving syslog over **UDP and TCP**
