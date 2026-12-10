@@ -1,0 +1,46 @@
+version: "2.4"
+
+services:
+  moslog-app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: moslog:1.0.0
+    container_name: moslog-app
+    restart: unless-stopped
+    mem_limit: 256m
+    environment:
+      MOSLOG_DATA: /data
+      MOSLOG_PORT: "8080"
+      MOSLOG_INGEST_PORT: "1601"
+    ports:
+      - "8090:8080"
+      - "127.0.0.1:1601:1601"
+    volumes:
+      - moslog-data:/data
+    networks:
+      - moslog-net
+
+  moslog-rsyslog:
+    build:
+      context: .
+      dockerfile: Dockerfile.rsyslog
+    image: moslog-rsyslog:1.0.0
+    container_name: moslog-rsyslog
+    restart: unless-stopped
+    mem_limit: 128m
+    depends_on:
+      - moslog-app
+    # Host networking preserves the real sender IP (Docker NAT would
+    # replace it with the bridge gateway) and binds 5514 directly.
+    network_mode: host
+    volumes:
+      - moslog-spool:/var/spool/rsyslog
+
+volumes:
+  moslog-data:
+  moslog-spool:
+
+networks:
+  moslog-net:
+    driver: bridge

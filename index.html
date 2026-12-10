@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="en" data-theme="midnight-teal">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MosLog</title><link rel="icon" href="/icon.png">
+<style>
+/* MosSuite design tokens — shared with MosNIC (frontend/src/index.css).
+   Future suite apps should reuse this block verbatim. */
+:root{color-scheme:light;--mosnic-tooltip-bg:#ffffff;--mosnic-tooltip-border:#cbd5e1;
+--mosnic-tooltip-text:#0f172a;--mosnic-bg:#f1f5f9;--mosnic-surface:#ffffff;
+--mosnic-surface-muted:#f8fafc;--mosnic-text:#0f172a;--mosnic-muted:#64748b;
+--mosnic-border:#e2e8f0;--mosnic-accent:#0d9488;--mosnic-on-accent:#ffffff;
+--mosnic-focus:#0d9488;--mosnic-shadow:rgba(15,23,42,.08);
+--bg:var(--mosnic-bg);--card:var(--mosnic-surface);--ink:var(--mosnic-text);
+--muted:var(--mosnic-muted);--line:var(--mosnic-border);--accent:var(--mosnic-accent);
+--accent2:var(--mosnic-accent);--warn:#b45309;--bad:#b42318;--ok:#067647}
+html[data-theme="midnight-teal"]{color-scheme:dark;--mosnic-bg:#0f172a;--mosnic-surface:#1e293b;
+--mosnic-surface-muted:#16233a;--mosnic-text:#f1f5f9;--mosnic-muted:#94a3b8;
+--mosnic-border:#334155;--mosnic-accent:#14b8a6;--mosnic-on-accent:#042f2e;
+--mosnic-focus:#14b8a6;--mosnic-shadow:rgba(0,0,0,.4);--mosnic-tooltip-bg:#1e293b;
+--mosnic-tooltip-border:#475569;--mosnic-tooltip-text:#f1f5f9}
+html[data-theme="daylight"]{--mosnic-bg:#ffffff;--mosnic-surface:#f8fafc;
+--mosnic-surface-muted:#f1f5f9;--mosnic-text:#0f172a;--mosnic-muted:#475569;
+--mosnic-border:#e2e8f0;--mosnic-accent:#0d9488;--mosnic-on-accent:#ffffff;
+--mosnic-focus:#0d9488;--mosnic-shadow:rgba(15,23,42,.08)}
+html[data-theme="graphite-violet"]{color-scheme:dark;--mosnic-bg:#111827;--mosnic-surface:#1f2937;
+--mosnic-surface-muted:#182234;--mosnic-text:#f9fafb;--mosnic-muted:#9ca3af;
+--mosnic-border:#374151;--mosnic-accent:#8b5cf6;--mosnic-on-accent:#ffffff;
+--mosnic-focus:#8b5cf6;--mosnic-shadow:rgba(0,0,0,.45);--mosnic-tooltip-bg:#1f2937;
+--mosnic-tooltip-border:#4b5563;--mosnic-tooltip-text:#f9fafb}
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--ink)}
+button,input,select,textarea{font:inherit}button{cursor:pointer}
+.layout{display:flex;height:100vh;height:100dvh;overflow:hidden}
+.sidebar{width:238px;flex:0 0 238px;background:#0f172a;color:#e2e8f0;padding:20px 14px;overflow-y:auto}
+html[data-theme="daylight"] .sidebar{background:#f8fafc;color:#0f172a;border-right:1px solid var(--line)}
+.brand{display:flex;gap:10px;align-items:center;margin:0 8px 4px}.brand img{width:40px;height:40px;border-radius:9999px;object-fit:cover;box-shadow:0 0 0 1px #334155}
+.brand h1{font-size:22px;margin:0}.sub{margin:0 8px 18px;color:#94a3b8;font-size:12px}
+.sidebar nav button{display:flex;justify-content:space-between;width:100%;border:0;background:transparent;color:inherit;text-align:left;padding:8px 10px;border-radius:8px;margin:2px 0;font-size:14px}
+.sidebar nav button:hover,.sidebar nav button.active{background:rgba(13,148,136,.18)}
+.badge{background:#f59e0b;color:#451a03;border-radius:999px;padding:0 7px;font-size:11px;font-weight:800}
+.sidebar h2{font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:#94a3b8;margin:18px 10px 6px}
+.stream{display:flex;justify-content:space-between;padding:6px 10px;font-size:13px;color:inherit}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#34d399;margin-right:7px}
+.health{margin-top:18px;background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.12);border-radius:12px;padding:11px;font-size:12px;line-height:1.5}
+html[data-theme="daylight"] .health{background:var(--card);border-color:var(--line)}
+.main{flex:1;padding:24px;max-width:1320px;margin:0 auto;width:100%;overflow-y:auto}
+.top{display:flex;justify-content:space-between;gap:14px;align-items:flex-start;flex-wrap:wrap}
+.top h1{margin:0;font-size:26px;letter-spacing:-.03em}.top p{margin:5px 0 0;color:var(--muted);font-size:13px}
+.theme{display:flex;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:3px}
+.theme button{border:0;background:transparent;color:var(--muted);padding:7px 9px;border-radius:9px;font-size:12px;font-weight:750}
+.theme button.active{background:var(--accent);color:var(--mosnic-on-accent)}
+.querybar{display:grid;grid-template-columns:minmax(0,1fr) 130px 118px 104px;gap:9px;margin:18px 0 12px}
+.query,.range,.btn,.btn2{border:1px solid var(--line);background:var(--card);color:var(--ink);border-radius:12px;padding:11px 12px}
+.query{font-family:ui-monospace,Menlo,monospace;font-size:13px}.btn{font-weight:800;color:var(--accent)}
+.btn.paused{color:var(--warn)}.btn2{background:var(--accent);color:var(--mosnic-on-accent);border-color:var(--accent);font-weight:800}
+.chips{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px}
+.chip{border:1px solid var(--line);background:var(--card);color:var(--muted);border-radius:999px;padding:7px 11px;font-size:12px;font-weight:750}
+.chip.active{background:rgba(13,148,136,.14);border-color:var(--accent);color:var(--accent)}
+.stats{display:grid;grid-template-columns:repeat(5,1fr);gap:10px;margin-bottom:13px}
+.stat,.panel{background:var(--card);border:1px solid var(--line);border-radius:15px;padding:14px}
+.stat span{font-size:11px;color:var(--muted)}.stat strong{display:block;font-size:23px;margin:3px 0 1px}.stat small{color:var(--muted);font-size:11px}
+.stat.warn strong{color:#d97706}.stat.good strong{color:var(--accent)}
+.grid{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(260px,.85fr);gap:13px;align-items:start}
+.panel{margin-bottom:13px}.head{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px}
+.head h2{font-size:15px;margin:0}.head span{font-size:12px;color:var(--muted)}
+.chart{height:118px;display:flex;align-items:flex-end;gap:4px;border-bottom:1px solid var(--line)}
+.bar{flex:1;background:linear-gradient(180deg,var(--accent),#0d9488);border-radius:4px 4px 0 0;min-height:3px}
+.bar.err{background:linear-gradient(180deg,#fbbf24,#d97706)}
+.axis{display:flex;justify-content:space-between;color:var(--muted);font-size:11px;margin-top:7px}
+.events{display:grid;gap:7px}.event{width:100%;text-align:left;border:1px solid var(--line);background:var(--mosnic-surface-muted);color:var(--ink);border-radius:12px;padding:10px 11px;display:grid;grid-template-columns:118px 78px 110px minmax(0,1fr);gap:9px;align-items:center}
+.event.selected{border-color:var(--accent);box-shadow:0 0 0 2px rgba(13,148,136,.18)}
+.time{font-family:ui-monospace,Menlo,monospace;font-size:11.5px;color:var(--muted)}
+.sev{font-size:10.5px;font-weight:900;border-radius:999px;padding:3px 7px;text-align:center;text-transform:uppercase}
+.sev.err{background:rgba(239,68,68,.16);color:#dc2626}.sev.warn{background:rgba(245,158,11,.18);color:#b45309}.sev.info{background:rgba(13,148,136,.15);color:var(--accent)}
+.source{font-size:12px;font-weight:800;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.msg{font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.fields{display:grid;grid-template-columns:1fr 1fr;gap:8px}.field{background:var(--mosnic-surface-muted);border:1px solid var(--line);border-radius:11px;padding:9px}
+.field span{display:block;color:var(--muted);font-size:11px;margin-bottom:2px}.field b{font-size:12.5px;word-break:break-word}
+.raw{margin-top:10px;background:#020617;color:#a7f3d0;border:1px solid var(--line);border-radius:12px;padding:11px;font-family:ui-monospace,Menlo,monospace;font-size:11px;line-height:1.55;word-break:break-word;white-space:pre-wrap}
+.rank{display:grid;gap:10px}.rankrow{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;font-size:12.5px}
+.meter{grid-column:1/-1;height:6px;background:var(--mosnic-surface-muted);border-radius:999px;overflow:hidden}.meter i{display:block;height:100%;background:var(--accent)}
+.row{display:flex;justify-content:space-between;gap:10px;padding:10px 0;border-top:1px solid var(--line);font-size:13px}
+.row:first-of-type{border-top:0}.row span{color:var(--muted)}.on{color:var(--accent);font-weight:900}
+table{width:100%;border-collapse:collapse;font-size:13px}th,td{text-align:left;padding:8px;border-bottom:1px solid var(--line)}th{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.06em}
+label{display:block;font-size:12px;color:var(--muted);margin:10px 0 4px}
+input[type=text],input[type=password],input[type=number],select,textarea{width:100%;border:1px solid var(--line);background:var(--mosnic-surface-muted);color:var(--ink);border-radius:10px;padding:10px}
+.formgrid{display:grid;grid-template-columns:1fr 1fr;gap:12px}.actions{display:flex;gap:8px;margin-top:13px;flex-wrap:wrap}
+.small{font-size:12px;color:var(--muted)}.mono{font-family:ui-monospace,Menlo,monospace}
+.pager{display:flex;gap:8px;align-items:center;margin-top:12px}
+@media(max-width:900px){.sidebar{display:none}.stats{grid-template-columns:1fr 1fr}.grid{grid-template-columns:1fr}.querybar{grid-template-columns:1fr 120px}.event{grid-template-columns:104px 74px minmax(0,1fr)}.source{display:none}.formgrid{grid-template-columns:1fr}}
+</style></head>
+<body>
+<div class="layout">
+ <aside class="sidebar">
+  <div class="brand"><img src="/icon.png" alt="Mo"><h1>MosLog</h1></div>
+  <p class="sub">rsyslog · SIEM-lite</p>
+  <nav id="nav"></nav>
+  <h2>Streams</h2><div id="streams"></div>
+  <div class="health" id="health">Checking collector…</div>
+  <h2>Account</h2>
+  <div class="stream"><span id="who"></span><button class="chip" id="logout">Sign out</button></div>
+ </aside>
+ <main class="main">
+  <div class="top">
+   <div><h1 id="title">Log search</h1><p>Fast rsyslog search, parsing, alerting and retention — standalone, no external dependencies.</p></div>
+   <div class="theme" id="themes">
+    <button data-theme="daylight">Daylight</button><button data-theme="midnight-teal">Midnight Teal</button><button data-theme="graphite-violet">Graphite Violet</button>
+   </div>
+  </div>
+  <div id="view"></div>
+ </main>
+</div>
+<script>
+const $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let me=null, section='Search', cat='All', live=true, offset=0, selectedId=null, timer=null;
+const sections=['Search','Streams','Alerts','Dashboards','Inputs','Parsers','Retention','Settings'];
+async function api(path,opts={}){const r=await fetch(path,{headers:{'Content-Type':'application/json','X-CSRF':me?.csrf||''},...opts});
+ if(r.status===401){location.href='/login';throw new Error('auth')} const d=await r.json().catch(()=>({}));
+ if(!r.ok)throw new Error(d.error||r.status); return d}
+function setTheme(t){document.documentElement.dataset.theme=t;localStorage.setItem('moslog-theme',t);
+ $$('#themes button').forEach(b=>b.classList.toggle('active',b.dataset.theme===t))}
+$$('#themes button').forEach(b=>b.onclick=()=>setTheme(b.dataset.theme));
+setTheme(localStorage.getItem('moslog-theme')||'midnight-teal');
+function nav(alerts=0){$('#nav').innerHTML=sections.map(s=>`<button data-s="${s}" class="${s===section?'active':''}">${s}${s==='Alerts'&&alerts?`<span class="badge">${alerts}</span>`:''}</button>`).join('');
+ $$('#nav button').forEach(b=>b.onclick=()=>{section=b.dataset.s;offset=0;render()})}
+async function chrome(){const s=await api('/api/stats');nav(s.open_alerts);
+ $('#streams').innerHTML=s.streams.map(x=>`<div class="stream"><span><i class="dot"></i>${esc(x.category)}</span><span>${x.per_min}/m</span></div>`).join('')||'<div class="stream">No streams yet</div>';
+ $('#health').innerHTML=`<b>Collector ${s.collector_healthy?'healthy':'waiting'}</b><br>rsyslog UDP/TCP on 5514. ${s.dropped} dropped, ${s.queued} queued.`;
+ return s}
+function sevClass(n){return n<=3?'err':n===4?'warn':'info'}
+async function render(){clearInterval(timer);$('#title').textContent=section==='Search'?'Log search':section;nav();
+ try{await chrome()}catch(e){}
+ if(section==='Search')return searchView();
+ if(section==='Streams')return streamsView();
+ if(section==='Alerts')return alertsView();
+ if(section==='Dashboards')return dashView();
+ if(section==='Inputs')return inputsView();
+ if(section==='Parsers')return parsersView();
+ if(section==='Retention')return retentionView();
+ if(section==='Settings')return settingsView();
+}
+async function searchView(){
+ $('#view').innerHTML=`
+ <div class="querybar"><input class="query" id="q" placeholder='severity:<=4 host:fw-01 "failed password"' value="${esc(localStorage.getItem('moslog-q')||'')}">
+ <select class="range" id="range"><option value="15">Last 15 min</option><option value="60" selected>Last hour</option><option value="1440">Last 24 hours</option><option value="10080">Last 7 days</option><option value="43200">Last 30 days</option></select>
+ <button class="btn" id="live"></button><button class="btn2" id="go">Search</button></div>
+ <div class="chips" id="chips"></div><section class="stats" id="stats"></section>
+ <section class="grid"><div>
+  <div class="panel"><div class="head"><h2>Event volume</h2><span>Errors highlighted</span></div><div class="chart" id="chart"></div><div class="axis"><span>Earlier</span><span>Now</span></div></div>
+  <div class="panel"><div class="head"><h2>Events</h2><span id="count"></span></div><div class="events" id="events"></div>
+  <div class="pager"><button class="chip" id="prev">Previous</button><button class="chip" id="next">Next</button>
+  <button class="chip" id="save">Save search</button><button class="chip" id="csv">Export CSV</button><button class="chip" id="json">Export JSON</button></div></div>
+ </div><div><div class="panel" id="detail"><p class="small">Select an event.</p></div>
+ <div class="panel"><div class="head"><h2>Top sources</h2><span>Selected range</span></div><div class="rank" id="tops"></div></div>
+ <div class="panel"><div class="head"><h2>Saved searches</h2></div><div id="saved"></div></div></div></section>`;
+ const cats=['All','Errors','Firewall','Auth','Network','Servers'];
+ const drawChips=()=>{$('#chips').innerHTML=cats.map(c=>`<button class="chip ${c===cat?'active':''}" data-c="${c}">${c}</button>`).join('');
+  $$('#chips button').forEach(b=>b.onclick=()=>{cat=b.dataset.c;offset=0;drawChips();load()})};
+ const drawLive=()=>{$('#live').textContent=live?'● Live tail':'Ⅱ Paused';$('#live').classList.toggle('paused',!live)};
+ $('#live').onclick=()=>{live=!live;drawLive()};
+ $('#go').onclick=()=>{offset=0;load()};
+ $('#q').addEventListener('keydown',e=>{if(e.key==='Enter'){offset=0;load()}});
+ $('#prev').onclick=()=>{offset=Math.max(0,offset-50);load()};
+ $('#next').onclick=()=>{offset+=50;load()};
+ $('#save').onclick=async()=>{const name=prompt('Saved search name');if(!name)return;
+  await api('/api/saved',{method:'POST',body:JSON.stringify({name,query:$('#q').value,range_minutes:+$('#range').value})});load()};
+ const exp=f=>{location.href=`/api/export?format=${f}&q=${encodeURIComponent($('#q').value)}&minutes=${$('#range').value}&category=${encodeURIComponent(cat)}`};
+ $('#csv').onclick=()=>exp('csv');$('#json').onclick=()=>exp('json');
+ drawChips();drawLive();
+ async function load(){
+  localStorage.setItem('moslog-q',$('#q').value);
+  const mins=$('#range').value,q=encodeURIComponent($('#q').value);
+  const [s,d]=await Promise.all([api('/api/stats'),api(`/api/events?q=${q}&minutes=${mins}&category=${encodeURIComponent(cat)}&limit=50&offset=${offset}`)]);
+  $('#stats').innerHTML=`
+   <div class="stat good"><span>Ingest rate</span><strong>${s.per_min.toLocaleString()}</strong><small>messages / min</small></div>
+   <div class="stat"><span>Events today</span><strong>${s.today.toLocaleString()}</strong><small>indexed locally</small></div>
+   <div class="stat warn"><span>Errors today</span><strong>${s.errors_today.toLocaleString()}</strong><small>severity ≤ error</small></div>
+   <div class="stat warn"><span>Active alerts</span><strong>${s.open_alerts}</strong><small>open</small></div>
+   <div class="stat"><span>Storage</span><strong>${s.storage_mb.toFixed(1)} MB</strong><small>${s.retention_days}-day retention</small></div>`;
+  const max=Math.max(1,...s.volume.map(v=>v.count));
+  $('#chart').innerHTML=s.volume.map(v=>`<div class="bar ${v.errors?'err':''}" title="${v.count} events, ${v.errors} errors" style="height:${Math.max(3,v.count/max*100)}%"></div>`).join('');
+  $('#count').textContent=`${d.total.toLocaleString()} matching · showing ${d.events.length}`;
+  $('#events').innerHTML=d.events.map(e=>`<button class="event ${e.id===selectedId?'selected':''}" data-id="${e.id}">
+   <span class="time">${esc(e.time.slice(11,19))} ${esc(e.time.slice(0,10))}</span><span class="sev ${sevClass(e.severity)}">${esc(e.severity_name)}</span>
+   <span class="source">${esc(e.host||e.source_ip)}</span><span class="msg">${esc(e.message)}</span></button>`).join('')||'<p class="small">No events match. Send syslog to UDP/TCP 5514 or widen the range.</p>';
+  $$('#events .event').forEach(el=>el.onclick=()=>detail(+el.dataset.id));
+  const tmax=Math.max(1,...s.top_sources.map(x=>x.count));
+  $('#tops').innerHTML=s.top_sources.map(x=>`<div class="rankrow"><b>${esc(x.host||x.source_ip||'unknown')}</b><span>${x.count.toLocaleString()}</span><div class="meter"><i style="width:${x.count/tmax*100}%"></i></div></div>`).join('')||'<p class="small">No sources yet.</p>';
+  const saved=await api('/api/saved');
+  $('#saved').innerHTML=saved.searches.map(x=>`<div class="row"><div><b>${esc(x.name)}</b><br><span class="mono">${esc(x.query||'(all)')}</span></div><button class="chip" data-q="${esc(x.query)}" data-r="${x.range_minutes}">Run</button></div>`).join('')||'<p class="small">None saved.</p>';
+  $$('#saved button').forEach(b=>b.onclick=()=>{$('#q').value=b.dataset.q;$('#range').value=b.dataset.r;offset=0;load()});
+  if(d.events.length&&!selectedId)detail(d.events[0].id);
+ }
+ async function detail(id){selectedId=id;const e=await api('/api/events/'+id);
+  $$('#events .event').forEach(el=>el.classList.toggle('selected',+el.dataset.id===id));
+  const f={time:e.time,host:e.host,source_ip:e.source_ip,program:e.program,facility:e.facility_name,severity:e.severity_name,stream:e.category,transport:e.transport,...e.fields};
+  $('#detail').innerHTML=`<div class="head"><h2>Event detail</h2><span>#${e.id}</span></div>
+   <div class="fields">${Object.entries(f).filter(([,v])=>v!==''&&v!=null).map(([k,v])=>`<div class="field"><span>${esc(k)}</span><b>${esc(v)}</b></div>`).join('')}</div>
+   <div class="raw">${esc(e.raw)}</div>
+   <div class="actions"><button class="btn2" id="mkalert">Create alert from event</button></div>`;
+  $('#mkalert').onclick=async()=>{await api('/api/rules',{method:'POST',body:JSON.stringify({name:'Alert: '+(e.program||e.host||'event'),kind:'custom',pattern:e.message.slice(0,60),category:e.category,max_severity:e.severity,threshold:5,window_minutes:5})});alert('Alert rule created')};
+ }
+ await load();
+ timer=setInterval(()=>{if(live&&section==='Search')load().catch(()=>{})},4000);
+}
+async function streamsView(){const d=await api('/api/streams');
+ $('#view').innerHTML=`<div class="panel"><div class="head"><h2>Streams</h2><span>Last hour</span></div>
+ <table><tr><th>Stream</th><th>Events</th><th>Per min</th><th>Errors</th><th>Sources</th><th></th></tr>
+ ${d.streams.map(s=>`<tr><td><b>${esc(s.category)}</b></td><td>${s.count}</td><td>${s.per_min}</td><td>${s.errors}</td><td>${s.sources}</td><td><button class="chip" data-c="${esc(s.category)}">Open</button></td></tr>`).join('')}</table></div>`;
+ $$('#view button[data-c]').forEach(b=>b.onclick=()=>{cat=b.dataset.c;section='Search';render()})}
+async function alertsView(){const d=await api('/api/alerts');
+ $('#view').innerHTML=`<div class="panel"><div class="head"><h2>Alerts</h2><span>${d.alerts.filter(a=>a.status==='open').length} open</span></div>
+ ${d.alerts.map(a=>`<div class="row"><div><b>${esc(a.title)}</b><br><span>${esc(a.detail)} · ${new Date(a.created_at*1000).toLocaleString()} · ${esc(a.status)}</span></div>
+ ${a.status==='open'?`<button class="chip" data-ack="${a.id}">Acknowledge</button>`:''}</div>`).join('')||'<p class="small">No alerts.</p>'}</div>
+ <div class="panel"><div class="head"><h2>Alert rules</h2><span>Notifications off by default</span></div>
+ ${d.rules.map(r=>`<div class="row"><div><b>${esc(r.name)}</b><br><span>${esc(r.kind)} · threshold ${r.threshold} / ${r.window_minutes} min · cooldown ${r.cooldown_minutes} min</span></div>
+ <button class="chip" data-rule="${r.id}" data-on="${r.enabled}">${r.enabled?'On':'Off'}</button></div>`).join('')}
+ <div class="formgrid"><div><label>New rule name</label><input type="text" id="rn"></div>
+ <div><label>Message contains</label><input type="text" id="rp"></div>
+ <div><label>Threshold</label><input type="number" id="rt" value="10"></div>
+ <div><label>Window minutes</label><input type="number" id="rw" value="5"></div></div>
+ <div class="actions"><button class="btn2" id="addr">Add rule</button></div></div>`;
+ $$('[data-ack]').forEach(b=>b.onclick=async()=>{await api('/api/alerts/'+b.dataset.ack+'/ack',{method:'POST',body:'{}'});render()});
+ $$('[data-rule]').forEach(b=>b.onclick=async()=>{await api('/api/rules/'+b.dataset.rule,{method:'PUT',body:JSON.stringify({enabled:b.dataset.on!=='1'})});render()});
+ $('#addr').onclick=async()=>{await api('/api/rules',{method:'POST',body:JSON.stringify({name:$('#rn').value,kind:'custom',pattern:$('#rp').value,threshold:+$('#rt').value,window_minutes:+$('#rw').value})});render()}}
+async function dashView(){const d=await api('/api/dashboard?minutes=1440');
+ const list=(title,rows,key)=>`<div class="panel"><div class="head"><h2>${title}</h2><span>24 hours</span></div><div class="rank">
+ ${rows.map(x=>`<div class="rankrow"><b>${esc(x[key]||'unknown')}</b><span>${x.count}</span><div class="meter"><i style="width:${x.count/Math.max(1,...rows.map(y=>y.count))*100}%"></i></div></div>`).join('')||'<p class="small">No data.</p>'}</div></div>`;
+ $('#view').innerHTML=`<section class="grid"><div>${list('Top sources',d.top_sources,'host')}${list('Top programs',d.top_programs,'program')}</div>
+ <div>${list('Severities',d.severities,'severity_name')}${list('Streams',d.streams,'category')}</div></section>`}
+async function inputsView(){const d=await api('/api/inputs');
+ $('#view').innerHTML=`<div class="panel"><div class="head"><h2>Inputs</h2><span>rsyslog collector</span></div>
+ <table><tr><th>Input</th><th>Endpoint</th><th>Status</th><th>Received</th></tr>
+ ${d.inputs.map(i=>`<tr><td><b>${esc(i.name)}</b></td><td class="mono">${esc(i.endpoint)}</td><td>${esc(i.status)}</td><td>${i.received}</td></tr>`).join('')}</table>
+ <p class="small">Sender allowlist: <span class="mono">${esc(d.allowlist||'all')}</span> · rate limit ${d.rate}/s per sender · max message ${d.max_bytes} bytes · dropped ${d.dropped}.</p>
+ ${me.role==='admin'?`<p class="small">HTTP JSON ingest token (admin only): <span class="mono">${esc(d.ingest_token)}</span></p>
+ <div class="actions"><button class="chip" id="rotate">Rotate token</button></div>`:''}
+ <div class="raw">rsyslog sender:  *.* action(type="omfwd" target="moslog.example.com" port="5514" protocol="tcp")
+traditional:    *.* @@moslog.example.com:5514   (TCP)   or   *.* @moslog.example.com:5514   (UDP)</div></div>`;
+ const r=$('#rotate');if(r)r.onclick=async()=>{await api('/api/inputs/rotate-token',{method:'POST',body:'{}'});render()}}
+async function parsersView(){const d=await api('/api/parsers');
+ $('#view').innerHTML=`<div class="panel"><div class="head"><h2>Parsers</h2><span>Raw message always preserved</span></div>
+ <table><tr><th>Parser</th><th>Extracts</th><th>Stream</th></tr>
+ ${d.parsers.map(p=>`<tr><td><b>${esc(p.name)}</b></td><td>${esc(p.extracts)}</td><td>${esc(p.stream)}</td></tr>`).join('')}</table></div>`}
+async function retentionView(){const d=await api('/api/settings');
+ $('#view').innerHTML=`<div class="panel"><div class="head"><h2>Retention</h2><span>${d.storage_mb.toFixed(1)} MB stored</span></div>
+ <div class="formgrid"><div><label>Keep days</label><input type="number" id="days" value="${esc(d.settings.retention_days)}"></div>
+ <div><label>Max storage MB</label><input type="number" id="maxmb" value="${esc(d.settings.max_storage_mb)}"></div></div>
+ <p class="small">Cleanup runs hourly and can be run now. Oldest events are removed first when the storage cap is exceeded.</p>
+ ${me.role==='admin'?'<div class="actions"><button class="btn2" id="save">Save</button><button class="chip" id="run">Run cleanup now</button></div>':'<p class="small">Admin role required to change retention.</p>'}
+ <p class="small" id="msg"></p></div>`;
+ if(me.role==='admin'){$('#save').onclick=async()=>{await api('/api/settings',{method:'PUT',body:JSON.stringify({retention_days:$('#days').value,max_storage_mb:$('#maxmb').value})});$('#msg').textContent='Saved.'};
+ $('#run').onclick=async()=>{const r=await api('/api/retention/run',{method:'POST',body:'{}'});$('#msg').textContent=`Deleted ${r.deleted} events.`}}}
+async function settingsView(){const d=await api('/api/settings');const s=d.settings;
+ let users='',audit='';
+ if(me.role==='admin'){const u=await api('/api/users');users=`<div class="panel"><div class="head"><h2>Users</h2></div>
+ ${u.users.map(x=>`<div class="row"><div><b>${esc(x.username)}</b><br><span>${esc(x.role)}${x.disabled?' · disabled':''}</span></div></div>`).join('')}
+ <div class="formgrid"><div><label>Username</label><input type="text" id="un"></div>
+ <div><label>Password</label><input type="password" id="up"></div>
+ <div><label>Role</label><select id="ur"><option>viewer</option><option>admin</option></select></div></div>
+ <div class="actions"><button class="btn2" id="adduser">Add user</button></div></div>`;
+ const a=await api('/api/audit');audit=`<div class="panel"><div class="head"><h2>Audit</h2></div>
+ ${a.audit.map(x=>`<div class="row"><div><b>${esc(x.action)}</b><br><span>${esc(x.username)} · ${esc(x.detail)}</span></div><span>${new Date(x.ts*1000).toLocaleString()}</span></div>`).join('')||'<p class="small">No audit entries.</p>'}</div>`}
+ $('#view').innerHTML=`<div class="panel"><div class="head"><h2>Settings</h2><span>MosLog ${esc(d.version)}</span></div>
+ <div class="formgrid">
+ <div><label>Sender allowlist (CIDRs, comma separated)</label><input type="text" id="allow" value="${esc(s.sender_allowlist)}"></div>
+ <div><label>Rate limit per sender / second</label><input type="number" id="rate" value="${esc(s.rate_per_sec_per_sender)}"></div>
+ <div><label>Max message bytes</label><input type="number" id="maxb" value="${esc(s.max_message_bytes)}"></div>
+ <div><label>Notifications</label><select id="notif"><option value="false">Off</option><option value="true" ${s.notifications_enabled==='true'?'selected':''}>On (recorded only)</option></select></div></div>
+ ${me.role==='admin'?'<div class="actions"><button class="btn2" id="save">Save settings</button></div>':'<p class="small">Admin role required to change settings.</p>'}
+ <p class="small" id="msg"></p></div>${users}${audit}`;
+ if(me.role==='admin'){$('#save').onclick=async()=>{await api('/api/settings',{method:'PUT',body:JSON.stringify({sender_allowlist:$('#allow').value,rate_per_sec_per_sender:$('#rate').value,max_message_bytes:$('#maxb').value,notifications_enabled:$('#notif').value})});$('#msg').textContent='Saved.'};
+ $('#adduser').onclick=async()=>{await api('/api/users',{method:'POST',body:JSON.stringify({username:$('#un').value,password:$('#up').value,role:$('#ur').value})});render()}}}
+(async()=>{me=await api('/api/me');$('#who').textContent=`${me.username} · ${me.role}`;
+ $('#logout').onclick=async()=>{await api('/api/logout',{method:'POST',body:'{}'});location.href='/login'};
+ render()})();
+</script></body></html>
