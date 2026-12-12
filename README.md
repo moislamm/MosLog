@@ -4,7 +4,8 @@
 features for homelabs and small networks.**
 
 It receives syslog, parses and indexes it locally, and gives you fast
-search, streams, dashboards, alert rules, retention controls and export —
+search, streams, dashboards, alert rules, reports, retention controls
+and export —
 without running a Graylog/OpenSearch/Elasticsearch cluster.
 
 MosLog is a standalone application. It has **no MosNIC integration or
@@ -48,7 +49,13 @@ chart, event list and parsed event detail.
   firewall/filterlog, DHCP, Docker, switch/Cisco-style and `key=value` logs
 - Alert rules for repeated SSH failures, error bursts, firewall-block
   bursts and new sources
-- Saved searches and CSV/JSON export
+- Saved searches and CSV/JSON event export
+- **Reports** (1.1.0): daily/period summary, top sources & programs,
+  severity trend, alert summary, authentication failures and
+  firewall/block activity templates with period presets/custom range,
+  stream/host/program/severity/query filters, on-screen preview, PDF and
+  CSV download, saved definitions, run history and optional daily/weekly
+  in-app scheduled generation (admin-only; email delivery off by default)
 - Retention by age and storage cap
 - First-run administrator creation — **no default credentials**
 - Admin/viewer roles, audit log, sender allowlist, per-sender rate limits
@@ -67,7 +74,7 @@ MosLog runs as two containers:
 - **`moslog-app`** — Python UI/API on host port **8090**. It stores events
   in a SQLite WAL + FTS5 index in the `moslog-data` Docker volume and
   provides batch ingestion, parsing, search, streams, dashboards, alerts,
-  retention, export, roles and audit logging.
+  reports, retention, export, roles and audit logging.
 
 No external search cluster or cloud service is required. Log data stays on
 your own host.
@@ -208,7 +215,12 @@ the named volumes are preserved.
 
 - SQLite is excellent for homelab and small-network log volumes; MosLog is
   not a multi-node search cluster. Retention by days and storage cap keeps
-  the index bounded.
+  the index bounded. The storage cap is measured on effective (used-page)
+  size, and cleanup runs in small committed batches that release the
+  database lock between batches, so retention cannot starve the UI or
+  ingest. Note the database file itself does not shrink when events are
+  deleted (pages go to SQLite's freelist for reuse); reclaiming disk needs
+  an offline VACUUM with enough free space.
 - Alert notifications are recorded in-app. External notification channels
   are off/not configured by default.
 - TLS syslog is not included in v1.
@@ -233,3 +245,12 @@ self-hosted, rsyslog, syslog, log management, log analysis, SIEM,
 Graylog alternative, security monitoring, homelab, home server, Docker,
 Python, SQLite, FTS5, log search, alerting, network monitoring,
 observability, privacy, local-first.
+
+## Performance (1.1.2)
+
+Stats, dashboard, streams and report previews are cached
+(stale-while-revalidate, 30–60s TTL, background refresh with stampede
+protection and startup pre-warming), so the initial page loads promptly
+even with a million stored events. The UI renders events independently
+of statistics and shows loading states while aggregates refresh.
+

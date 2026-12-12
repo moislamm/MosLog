@@ -23,9 +23,9 @@ from collections import defaultdict, deque
 from datetime import datetime, timezone
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
-VERSION = "1.0.0"
+VERSION = "1.1.2"
 DATA_DIR = os.environ.get("MOSLOG_DATA", "/data")
 DB_PATH = os.path.join(DATA_DIR, "moslog.db")
 HOST = os.environ.get("MOSLOG_HOST", "0.0.0.0")
@@ -47,6 +47,7 @@ DEFAULT_SETTINGS = {
     "rate_per_sec_per_sender": "2000",
     "max_message_bytes": "16384",
     "notifications_enabled": "false",
+    "report_email_enabled": "false",
     "ingest_token": "",
 }
 
@@ -59,6 +60,30 @@ _rate_lock = threading.Lock()
 _started = time.time()
 _settings_cache = {}
 _settings_at = 0.0
+_health_lock = threading.Lock()
+_health_events = 0
+_health_at = 0.0
+_health_refreshing = False
+
+# Aggregate cache: stats/dashboard/streams/report previews are expensive
+# 24h scans on a million-event DB. Serve fresh/stale cached values instantly
+# and refresh in the background (stale-while-revalidate), with a single
+# compute lock so refreshes never stampede SQLite in parallel.
+_aggregate_cache = {}
+_aggregate_lock = threading.Lock()
+_aggregate_compute_lock = threading.Lock()
+STATS_CACHE_TTL = 30
+DASHBOARD_CACHE_TTL = 60
+STREAMS_CACHE_TTL = 30
+REPORT_CACHE_TTL = 300
+
+# Retention deletes in small committed batches and releases _db_lock between
+# them, so an hourly cleanup can never starve the UI or ingest. The per-run
+# cap is deliberately well above a busy home-lab hour (~31k events/hour was
+# observed live) while still bounding any single run.
+RETENTION_BATCH_SIZE = 1000
+RETENTION_MAX_DELETE_PER_RUN = 100000
+RETENTION_PAUSE_SECONDS = 0.1
 
 
 def now_ts():
@@ -77,8 +102,145 @@ def connect():
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA busy_timeout=30000")
+    conn.execute("PRAGMA cache_size=-32768")
+    conn.execute("PRAGMA temp_store=MEMORY")
     return conn
 
+
+def connect_readonly(timeout=2):
+    """Read-only WAL connection that never takes _db_lock.
+
+    SQLite WAL readers see a consistent snapshot without blocking the single
+    writer, so health/login/root stay responsive while retention or ingest
+    batches are running.
+    """
+    uri = "file:" + quote(DB_PATH) + "?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=timeout, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
+    conn.execute("PRAGMA query_only=ON")
+    conn.execute("PRAGMA cache_size=-32768")
+    conn.execute("PRAGMA temp_store=MEMORY")
+    return conn
+
+
+def _refresh_health_count():
+    global _health_events, _health_at, _health_refreshing
+    try:
+        conn = connect_readonly(timeout=30)
+        try:
+            events = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+        finally:
+            conn.close()
+        with _health_lock:
+            _health_events, _health_at = events, time.time()
+    except Exception:
+        pass
+    finally:
+        with _health_lock:
+            _health_refreshing = False
+
+
+def health_payload():
+    """Lock-free /healthz payload; count cached and refreshed in background.
+
+    COUNT(*) over a million-row table must never run in the health request
+    itself, and health checks every few seconds must not hammer SQLite.
+    """
+    global _health_refreshing
+    now = time.time()
+    with _health_lock:
+        events, cached_at, refreshing = _health_events, _health_at, _health_refreshing
+        if now - cached_at >= 30 and not refreshing:
+            _health_refreshing = True
+            refreshing = True
+            threading.Thread(target=_refresh_health_count, daemon=True).start()
+    return {"status": "ok", "version": VERSION, "events": events,
+            "queued": _ingest_queue.qsize(),
+            "uptime_s": int(now_ts() - _started)}
+
+
+def _cache_copy(value):
+    return json.loads(json.dumps(value))
+
+
+def _aggregate_entry(key):
+    return _aggregate_cache.setdefault(
+        key, {"value": None, "at": 0.0, "refreshing": False,
+              "retry_after": 0.0, "error": ""})
+
+
+def _aggregate_refresh(key, producer, ttl):
+    """Compute one aggregate in the background, serialised across keys."""
+    with _aggregate_compute_lock:
+        with _aggregate_lock:
+            entry = _aggregate_entry(key)
+            if entry["value"] is not None and time.time() - entry["at"] < ttl:
+                entry["refreshing"] = False
+                return
+        try:
+            value = producer()
+        except Exception as exc:  # keep serving stale/placeholder
+            with _aggregate_lock:
+                entry = _aggregate_entry(key)
+                entry["refreshing"] = False
+                entry["retry_after"] = time.time() + 15
+                entry["error"] = f"{type(exc).__name__}: {exc}"
+            return
+        with _aggregate_lock:
+            entry = _aggregate_entry(key)
+            entry["value"] = value
+            entry["at"] = time.time()
+            entry["refreshing"] = False
+            entry["retry_after"] = 0.0
+            entry["error"] = ""
+
+
+def _aggregate_get(key, ttl, producer, placeholder):
+    """Stale-while-revalidate aggregate lookup; never blocks on a scan."""
+    now = time.time()
+    start = False
+    with _aggregate_lock:
+        entry = _aggregate_entry(key)
+        value, at, refreshing = entry["value"], entry["at"], entry["refreshing"]
+        if now - at >= ttl and not refreshing and now >= entry["retry_after"]:
+            entry["refreshing"] = True
+            refreshing = True
+            start = True
+    if start:
+        threading.Thread(target=_aggregate_refresh,
+                         args=(key, producer, ttl), daemon=True).start()
+    out = _cache_copy(value if value is not None else placeholder)
+    if isinstance(out, dict):
+        out["_cache"] = {"generated_at": at, "age_s": round(now - at, 1) if at else None,
+                         "stale": bool(at and now - at >= ttl),
+                         "refreshing": refreshing}
+    return out
+
+
+def _aggregate_peek(key, max_age):
+    with _aggregate_lock:
+        entry = _aggregate_entry(key)
+        if entry["value"] is not None and time.time() - entry["at"] <= max_age:
+            return _cache_copy(entry["value"])
+    return None
+
+
+def _aggregate_store(key, value):
+    with _aggregate_lock:
+        entry = _aggregate_entry(key)
+        entry["value"] = _cache_copy(value)
+        entry["at"] = time.time()
+        entry["refreshing"] = False
+        entry["error"] = ""
+
+
+def _compute_readonly(fn):
+    conn = connect_readonly(timeout=30)
+    try:
+        return fn(conn)
+    finally:
+        conn.close()
 
 def init_db():
     with _db_lock, connect() as c:
@@ -128,6 +290,18 @@ def init_db():
         CREATE TABLE IF NOT EXISTS seen_sources(
           source TEXT PRIMARY KEY, first_seen REAL NOT NULL, last_seen REAL NOT NULL,
           event_count INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS report_definitions(
+          id INTEGER PRIMARY KEY, name TEXT NOT NULL, template TEXT NOT NULL,
+          params TEXT NOT NULL DEFAULT '{}', schedule TEXT NOT NULL DEFAULT 'none',
+          enabled INTEGER NOT NULL DEFAULT 1, created_by TEXT NOT NULL DEFAULT '',
+          created_at REAL NOT NULL, last_run_at REAL NOT NULL DEFAULT 0,
+          next_run_at REAL NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS report_runs(
+          id INTEGER PRIMARY KEY, definition_id INTEGER, template TEXT NOT NULL,
+          params TEXT NOT NULL DEFAULT '{}', format TEXT NOT NULL DEFAULT 'preview',
+          status TEXT NOT NULL DEFAULT 'generated', event_count INTEGER NOT NULL DEFAULT 0,
+          created_by TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL);
+        CREATE INDEX IF NOT EXISTS idx_report_runs_created ON report_runs(created_at DESC);
         """)
         try:
             c.execute("CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5("
@@ -557,6 +731,9 @@ def writer_thread():
                 flush_counters(c)
         except Exception:
             bump("store_errors", len(batch))
+        # Yield the GIL/lock briefly between batches so a large ingest
+        # backlog cannot monopolise _db_lock ahead of HTTP requests.
+        time.sleep(0.01)
 
 
 def ingest_server():
@@ -589,21 +766,114 @@ def _ingest_conn(conn, peer_ip):
                 buf = b""
 
 
-def run_retention(c):
-    cfg = all_settings(c)
-    days = max(1, int(cfg.get("retention_days") or 30))
+def db_effective_size_mb(c):
+    """Storage actually in use: allocated pages minus freelist, plus WAL.
+
+    Deleting rows moves pages onto SQLite's freelist; the main file does not
+    shrink without VACUUM. Basing the storage cap on raw file size therefore
+    never converges and (in v1.1.0) retention looped under the global lock
+    deleting batch after batch. Used-page accounting converges as rows go.
+    """
+    page_size = c.execute("PRAGMA page_size").fetchone()[0]
+    page_count = c.execute("PRAGMA page_count").fetchone()[0]
+    freelist = c.execute("PRAGMA freelist_count").fetchone()[0]
+    used = max(0, page_count - freelist) * page_size
+    try:
+        wal = os.path.getsize(DB_PATH + "-wal")
+    except OSError:
+        wal = 0
+    return (used + wal) / (1024 * 1024)
+
+
+def _retention_batch(limit, where, args):
+    """Delete up to `limit` oldest matching events in one committed batch.
+
+    Holds _db_lock only for this batch. Returns (deleted, effective_mb).
+    """
+    with _db_lock:
+        c = connect()
+        try:
+            ids = [r[0] for r in c.execute(
+                f"SELECT id FROM events {where} ORDER BY ts ASC LIMIT ?", (*args, limit))]
+            if ids:
+                _delete_events(c, ids)
+                c.commit()
+                try:
+                    # PASSIVE never blocks waiting for readers, unlike the
+                    # old TRUNCATE checkpoint inside the delete loop.
+                    c.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+                except sqlite3.OperationalError:
+                    pass
+            return len(ids), db_effective_size_mb(c)
+        finally:
+            c.close()
+
+
+def run_retention(batch_size=RETENTION_BATCH_SIZE,
+                  max_delete=RETENTION_MAX_DELETE_PER_RUN,
+                  pause_seconds=RETENTION_PAUSE_SECONDS,
+                  sleep_fn=time.sleep, on_batch=None):
+    """Bounded retention: age cap first, then storage cap, batch by batch.
+
+    Each batch commits and releases _db_lock, then pauses, so HTTP and
+    ingest interleave with cleanup. At most `max_delete` events are removed
+    per run; any remainder is handled by the next hourly/manual run.
+    `on_batch(deleted_so_far)` is called between batches, lock released.
+    """
+    batch_size = max(1, int(batch_size))
+    max_delete = max(0, int(max_delete))
+    with _db_lock:
+        c = connect()
+        try:
+            cfg = all_settings(c)
+        finally:
+            c.close()
+    try:
+        days = max(1, int(cfg.get("retention_days") or 30))
+    except (TypeError, ValueError):
+        days = 30
+    try:
+        max_mb = max(1, int(cfg.get("max_storage_mb") or 2048))
+    except (TypeError, ValueError):
+        max_mb = 2048
     cutoff = now_ts() - days * 86400
-    ids = [r[0] for r in c.execute("SELECT id FROM events WHERE ts<? LIMIT 200000", (cutoff,))]
-    _delete_events(c, ids)
-    max_mb = max(64, int(cfg.get("max_storage_mb") or 2048))
-    deleted = len(ids)
-    while db_size_mb() > max_mb:
-        ids = [r[0] for r in c.execute("SELECT id FROM events ORDER BY ts ASC LIMIT 5000")]
-        if not ids:
+    deleted = 0
+
+    def note_batch():
+        if on_batch is not None:
+            on_batch(deleted)
+        if pause_seconds:
+            sleep_fn(pause_seconds)
+
+    # Age-based retention, batched like everything else.
+    while deleted < max_delete:
+        limit = min(batch_size, max_delete - deleted)
+        n, _eff = _retention_batch(limit, "WHERE ts<?", (cutoff,))
+        if not n:
             break
-        _delete_events(c, ids)
-        deleted += len(ids)
-        c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        deleted += n
+        if deleted < max_delete:
+            note_batch()
+        if n < limit:
+            break
+
+    # Storage-cap retention, based on effective (used-page) size.
+    while deleted < max_delete:
+        with _db_lock:
+            c = connect()
+            try:
+                effective_mb = db_effective_size_mb(c)
+            finally:
+                c.close()
+        if effective_mb <= max_mb:
+            break
+        limit = min(batch_size, max_delete - deleted)
+        n, _eff = _retention_batch(limit, "", ())
+        if not n:
+            break
+        deleted += n
+        if deleted < max_delete:
+            note_batch()
     return deleted
 
 
@@ -634,8 +904,7 @@ def retention_thread():
     while True:
         time.sleep(3600)
         try:
-            with _db_lock, connect() as c:
-                run_retention(c)
+            run_retention()
         except Exception:
             pass
 
@@ -738,6 +1007,608 @@ def event_dict(r):
     return d
 
 
+# ------------------------------------------------------------------ reports
+REPORT_TEMPLATES = [
+    {"id": "summary", "name": "Daily / period summary",
+     "description": "Totals, errors, alerts, streams, top sources and notable events."},
+    {"id": "top", "name": "Top sources & programs",
+     "description": "Busiest hosts, programs and host/program pairs."},
+    {"id": "severity", "name": "Severity trend",
+     "description": "Severity mix and error/warning trend over the period."},
+    {"id": "alerts", "name": "Alert summary",
+     "description": "Alerts by rule, status and severity, with recent alerts."},
+    {"id": "auth", "name": "Authentication failures",
+     "description": "Failed logins by user, source IP and host."},
+    {"id": "firewall", "name": "Firewall / block activity",
+     "description": "Blocked traffic by source, destination, port and action."},
+]
+REPORT_PRESETS = {"1h": 3600, "24h": 86400, "7d": 7 * 86400, "30d": 30 * 86400}
+REPORT_MAX_SPAN = 366 * 86400
+REPORT_TOP_LIMIT = 20
+REPORT_EVENT_LIMIT = 25
+
+
+def can_manage_schedule(user):
+    return bool(user) and user.get("role") == "admin"
+
+
+def report_period(params):
+    """Resolve preset/custom range to (ts_from, ts_to, label, notices)."""
+    notices = []
+    ts_to = parse_ts(params.get("to"), None) if params.get("to") else now_ts()
+    if params.get("from"):
+        ts_from = parse_ts(params.get("from"), ts_to - 86400)
+        label = "Custom range"
+    else:
+        preset = str(params.get("preset", "24h"))
+        span = REPORT_PRESETS.get(preset, 86400)
+        ts_from = ts_to - span
+        label = {"1h": "Last hour", "24h": "Last 24 hours",
+                 "7d": "Last 7 days", "30d": "Last 30 days"}.get(preset, "Last 24 hours")
+    if ts_from > ts_to:
+        ts_from, ts_to = ts_to, ts_from
+        notices.append("Start was after end; the range was swapped.")
+    if ts_to - ts_from > REPORT_MAX_SPAN:
+        ts_from = ts_to - REPORT_MAX_SPAN
+        notices.append("Range limited to 366 days to keep the report bounded.")
+    return ts_from, ts_to, label, notices
+
+
+def report_where(c, params, ts_from, ts_to, extra=()):
+    """Shared bounded WHERE builder reusing MosLog query syntax."""
+    where, args, terms = parse_query(str(params.get("q", "") or "")[:500])
+    where += ["events.ts>=?", "events.ts<=?"]
+    args += [ts_from, ts_to]
+    category = str(params.get("category", "") or "")
+    if category and category != "All":
+        if category == "Errors":
+            where.append("events.severity<=3")
+        else:
+            where.append("events.category=?")
+            args.append(category)
+    for key, col in (("host", "host"), ("program", "program")):
+        val = str(params.get(key, "") or "").strip()[:200]
+        if val:
+            # Exact match so the (host,ts)/(program,ts) indexes apply; a
+            # %substring% LIKE forced a full scan of the period on every
+            # aggregation and could hold up the whole UI on a large DB.
+            where.append(f"events.{col}=?")
+            args.append(val)
+    sev = params.get("max_severity")
+    if sev not in (None, ""):
+        try:
+            where.append("events.severity<=?")
+            args.append(max(0, min(7, int(sev))))
+        except (TypeError, ValueError):
+            pass
+    for sql, val in extra:
+        where.append(sql)
+        if val is not None:
+            args.append(val)
+    join = ""
+    if terms:
+        fts_q = " AND ".join('"' + t.replace('"', '""') + '"' for t in terms)
+        try:
+            c.execute("SELECT rowid FROM events_fts WHERE events_fts MATCH ? LIMIT 1", (fts_q,))
+            join = " JOIN events_fts ON events_fts.rowid=events.id"
+            where.append("events_fts MATCH ?")
+            args.append(fts_q)
+        except sqlite3.OperationalError:
+            for t in terms:
+                where.append("(events.message LIKE ? OR events.raw LIKE ?)")
+                args.extend([f"%{t}%"] * 2)
+    return join, " WHERE " + " AND ".join(where), args
+
+
+def _top(c, join, clause, args, expr, limit=REPORT_TOP_LIMIT):
+    rows = c.execute(
+        f"SELECT {expr} AS label, COUNT(*) AS n FROM events{join}{clause} "
+        f"GROUP BY label ORDER BY n DESC, label LIMIT ?", args + [limit + 1]).fetchall()
+    total_groups = c.execute(
+        f"SELECT COUNT(DISTINCT {expr}) FROM events{join}{clause}", args).fetchone()[0]
+    out = [{"label": str(r[0]) if r[0] not in (None, "") else "(unknown)", "count": r[1]}
+           for r in rows[:limit]]
+    note = ""
+    if total_groups > limit:
+        note = f"Showing top {limit} of {total_groups} groups."
+    return out, note
+
+
+def _notable(c, join, clause, args, extra_sql="", limit=REPORT_EVENT_LIMIT):
+    rows = c.execute(
+        f"SELECT events.* FROM events{join}{clause}{extra_sql} "
+        "ORDER BY events.severity ASC, events.ts DESC LIMIT ?", args + [limit + 1]).fetchall()
+    events = [event_dict(r) for r in rows[:limit]]
+    return events, len(rows) > limit
+
+
+def _trend(c, join, clause, args, ts_from, ts_to):
+    span = max(60, ts_to - ts_from)
+    for bucket, fmt in ((3600, "%m-%d %H:00"), (86400, "%Y-%m-%d"), (7 * 86400, "%Y-%m-%d")):
+        if span / bucket <= 60:
+            break
+    rows = c.execute(
+        f"SELECT CAST((events.ts-?)/? AS INTEGER) b, COUNT(*), "
+        f"SUM(events.severity<=3), SUM(events.severity=4) FROM events{join}{clause} "
+        "GROUP BY b ORDER BY b", [ts_from, bucket] + args).fetchall()
+    by_bucket = {int(r[0]): r for r in rows}
+    out = []
+    for i in range(int(span // bucket) + 1):
+        r = by_bucket.get(i)
+        label = datetime.fromtimestamp(ts_from + i * bucket, timezone.utc).strftime(fmt)
+        out.append({"label": label, "count": r[1] if r else 0,
+                    "errors": (r[2] or 0) if r else 0, "warnings": (r[3] or 0) if r else 0})
+    return out
+
+
+def build_report(c, params):
+    template = str(params.get("template", "summary"))
+    if template not in {t["id"] for t in REPORT_TEMPLATES}:
+        template = "summary"
+    ts_from, ts_to, period_label, notices = report_period(params)
+    if template == "summary" and not str(params.get("q", "") or "").strip() \
+            and str(params.get("category", "") or "") in ("", "All") \
+            and not str(params.get("host", "") or "").strip() \
+            and not str(params.get("program", "") or "").strip() \
+            and str(params.get("max_severity", "") or "") == "":
+        return build_summary_report_fast(c, params, ts_from, ts_to,
+                                         period_label, notices)
+    extra = []
+    if template == "auth":
+        extra = [("(events.category='Auth' OR events.message LIKE '%failed password%' "
+                  "OR events.message LIKE '%authentication failure%' "
+                  "OR events.message LIKE '%Failed login%')", None)]
+    elif template == "firewall":
+        extra = [("(events.category='Firewall' OR events.message LIKE '%block%')", None)]
+    join, clause, args = report_where(c, params, ts_from, ts_to, extra)
+    total = c.execute(f"SELECT COUNT(*) FROM events{join}{clause}", args).fetchone()[0]
+    errors = c.execute(f"SELECT COUNT(*) FROM events{join}{clause} AND events.severity<=3",
+                       args).fetchone()[0]
+    warnings = c.execute(f"SELECT COUNT(*) FROM events{join}{clause} AND events.severity=4",
+                         args).fetchone()[0]
+    sources = c.execute(f"SELECT COUNT(DISTINCT events.host) FROM events{join}{clause}",
+                        args).fetchone()[0]
+    alerts = c.execute("SELECT COUNT(*) FROM alerts WHERE created_at>=? AND created_at<=?",
+                       (ts_from, ts_to)).fetchone()[0]
+    open_alerts = c.execute("SELECT COUNT(*) FROM alerts WHERE status='open'").fetchone()[0]
+    cards = [
+        {"label": "Events in period", "value": total},
+        {"label": "Errors (error and above)", "value": errors},
+        {"label": "Warnings", "value": warnings},
+        {"label": "Distinct hosts", "value": sources},
+        {"label": "Alerts in period", "value": alerts},
+        {"label": "Open alerts now", "value": open_alerts},
+    ]
+    sections = []
+
+    def bars(title, rows, note=""):
+        sections.append({"title": title, "kind": "bars", "rows": rows, "note": note})
+
+    def table(title, columns, rows, note=""):
+        sections.append({"title": title, "kind": "table", "columns": columns,
+                         "rows": rows, "note": note})
+
+    def events_section(title, evts, truncated):
+        table(title, ["Time (UTC)", "Severity", "Host", "Program", "Message"],
+              [[e["time"], e["severity_name"], e["host"] or e["source_ip"],
+                e["program"], e["message"][:300]] for e in evts],
+              f"Showing {len(evts)} notable events (most severe first); "
+              "more matched but are not listed." if truncated else "")
+
+    if total == 0 and template != "alerts":
+        notices.append("No events matched this period and filters.")
+    if template == "summary":
+        rows, note = _top(c, join, clause, args, "events.category")
+        bars("Events by stream", rows, note)
+        rows, note = _top(c, join, clause, args, "events.host", 10)
+        bars("Top sources", rows, note)
+        sev_rows = [{"label": SEVERITIES[r[0]], "count": r[1]} for r in c.execute(
+            f"SELECT events.severity, COUNT(*) FROM events{join}{clause} "
+            "GROUP BY events.severity ORDER BY events.severity", args)]
+        bars("Events by severity", sev_rows)
+        trend = _trend(c, join, clause, args, ts_from, ts_to)
+        table("Volume trend", ["Bucket (UTC)", "Events", "Errors", "Warnings"],
+              [[t["label"], t["count"], t["errors"], t["warnings"]] for t in trend])
+        evts, trunc = _notable(c, join, clause, args, " AND events.severity<=4")
+        events_section("Notable events", evts, trunc)
+    elif template == "top":
+        for title, expr in (("Top sources (hosts)", "events.host"),
+                            ("Top programs", "events.program"),
+                            ("Top streams", "events.category"),
+                            ("Top source IPs", "events.source_ip")):
+            rows, note = _top(c, join, clause, args, expr)
+            bars(title, rows, note)
+        pairs = c.execute(
+            f"SELECT events.host, events.program, COUNT(*) n FROM events{join}{clause} "
+            "GROUP BY events.host, events.program ORDER BY n DESC LIMIT ?",
+            args + [REPORT_TOP_LIMIT]).fetchall()
+        table("Top host / program pairs", ["Host", "Program", "Events"],
+              [[r[0] or "(unknown)", r[1] or "(unknown)", r[2]] for r in pairs])
+    elif template == "severity":
+        sev_rows = []
+        for sev in range(8):
+            n = c.execute(f"SELECT COUNT(*) FROM events{join}{clause} AND events.severity=?",
+                          args + [sev]).fetchone()[0]
+            sev_rows.append({"label": f"{sev} {SEVERITIES[sev]}", "count": n})
+        bars("Events by severity", sev_rows)
+        trend = _trend(c, join, clause, args, ts_from, ts_to)
+        table("Severity trend", ["Bucket (UTC)", "Events", "Errors", "Warnings"],
+              [[t["label"], t["count"], t["errors"], t["warnings"]] for t in trend])
+        err_clause_args = args
+        rows, note = _top(c, join, clause + " AND events.severity<=3", err_clause_args,
+                          "events.program", 10)
+        bars("Top error programs", rows, note)
+        rows, note = _top(c, join, clause + " AND events.severity<=3", err_clause_args,
+                          "events.host", 10)
+        bars("Top error hosts", rows, note)
+        evts, trunc = _notable(c, join, clause, args, " AND events.severity<=3")
+        events_section("Most severe events", evts, trunc)
+    elif template == "alerts":
+        for title, col in (("Alerts by rule", "rule_name"), ("Alerts by status", "status"),
+                           ("Alerts by severity", "severity")):
+            rows = [{"label": str(r[0]), "count": r[1]} for r in c.execute(
+                f"SELECT {col}, COUNT(*) FROM alerts WHERE created_at>=? AND created_at<=? "
+                f"GROUP BY {col} ORDER BY COUNT(*) DESC LIMIT ?", (ts_from, ts_to, REPORT_TOP_LIMIT))]
+            bars(title, rows)
+        recent = c.execute(
+            "SELECT created_at, severity, status, title, event_count, acknowledged_by "
+            "FROM alerts WHERE created_at>=? AND created_at<=? ORDER BY created_at DESC LIMIT ?",
+            (ts_from, ts_to, REPORT_EVENT_LIMIT + 1)).fetchall()
+        table("Recent alerts", ["Time (UTC)", "Severity", "Status", "Alert", "Events", "Ack by"],
+              [[iso(r[0]), r[1], r[2], r[3], r[4], r[5] or ""] for r in recent[:REPORT_EVENT_LIMIT]],
+              "Showing the most recent alerts; more matched but are not listed."
+              if len(recent) > REPORT_EVENT_LIMIT else "")
+        if alerts == 0:
+            notices.append("No alerts were raised in this period.")
+    elif template == "auth":
+        for title, expr in (("Failures by user", "json_extract(events.fields,'$.user')"),
+                            ("Failures by source IP", "json_extract(events.fields,'$.src_ip')"),
+                            ("Failures by host", "events.host"),
+                            ("Failures by program", "events.program")):
+            try:
+                rows, note = _top(c, join, clause, args, expr, 15)
+            except sqlite3.OperationalError:
+                rows, note = [], "Parsed field not available."
+            bars(title, [r for r in rows if r["label"] != "(unknown)"] or rows, note)
+        trend = _trend(c, join, clause, args, ts_from, ts_to)
+        table("Authentication failure trend", ["Bucket (UTC)", "Events", "Errors", "Warnings"],
+              [[t["label"], t["count"], t["errors"], t["warnings"]] for t in trend])
+        evts, trunc = _notable(c, join, clause, args)
+        events_section("Recent / notable authentication events", evts, trunc)
+    elif template == "firewall":
+        for title, expr in (("Activity by action", "json_extract(events.fields,'$.action')"),
+                            ("Top source IPs", "json_extract(events.fields,'$.src_ip')"),
+                            ("Top destination IPs", "json_extract(events.fields,'$.dst_ip')"),
+                            ("Top destination ports", "json_extract(events.fields,'$.dst_port')"),
+                            ("Activity by host", "events.host")):
+            try:
+                rows, note = _top(c, join, clause, args, expr, 15)
+            except sqlite3.OperationalError:
+                rows, note = [], "Parsed field not available."
+            bars(title, [r for r in rows if r["label"] != "(unknown)"] or rows, note)
+        trend = _trend(c, join, clause, args, ts_from, ts_to)
+        table("Firewall activity trend", ["Bucket (UTC)", "Events", "Errors", "Warnings"],
+              [[t["label"], t["count"], t["errors"], t["warnings"]] for t in trend])
+        evts, trunc = _notable(c, join, clause, args)
+        events_section("Notable firewall events", evts, trunc)
+    filters = {k: str(params.get(k, "") or "") for k in
+               ("category", "host", "program", "max_severity", "q")}
+    title = next(t["name"] for t in REPORT_TEMPLATES if t["id"] == template)
+    return {
+        "template": template, "title": title, "period_label": period_label,
+        "from": iso(ts_from)[:19] + "Z", "to": iso(ts_to)[:19] + "Z",
+        "generated_at": iso(now_ts())[:19] + "Z",
+        "filters": filters, "cards": cards, "sections": sections,
+        "notices": notices, "event_count": total, "version": VERSION,
+    }
+
+
+def report_csv(report):
+    out = io.StringIO()
+    w = csv.writer(out)
+    w.writerow(["MosLog report", report["title"]])
+    w.writerow(["Period", report["period_label"], report["from"], report["to"]])
+    w.writerow(["Generated (UTC)", report["generated_at"]])
+    w.writerow(["Filters", json.dumps(report["filters"])])
+    w.writerow([])
+    w.writerow(["Summary", "Value"])
+    for card in report["cards"]:
+        w.writerow([card["label"], card["value"]])
+    for note in report["notices"]:
+        w.writerow(["Notice", note])
+    for section in report["sections"]:
+        w.writerow([])
+        w.writerow([section["title"]])
+        if section["kind"] == "bars":
+            w.writerow(["Label", "Count"])
+            for r in section["rows"]:
+                w.writerow([r["label"], r["count"]])
+        else:
+            w.writerow(section["columns"])
+            for r in section["rows"]:
+                w.writerow(list(r))
+        if section.get("note"):
+            w.writerow(["Note", section["note"]])
+    return out.getvalue()
+
+
+def _png_rgb_thumbnail(path, size=96):
+    """Decode the bundled RGB PNG and downsample it for PDF embedding."""
+    import struct
+    import zlib
+    with open(path, "rb") as fh:
+        data = fh.read()
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        return None
+    pos, idat, width, height, colour = 8, b"", 0, 0, 2
+    while pos < len(data):
+        length = struct.unpack(">I", data[pos:pos + 4])[0]
+        kind = data[pos + 4:pos + 8]
+        chunk = data[pos + 8:pos + 8 + length]
+        if kind == b"IHDR":
+            width, height, depth, colour = struct.unpack(">IIBB", chunk[:10])
+            if depth != 8 or colour not in (2, 6):
+                return None
+        elif kind == b"IDAT":
+            idat += chunk
+        pos += 12 + length
+    bpp = 3 if colour == 2 else 4
+    raw = zlib.decompress(idat)
+    stride = width * bpp
+    rows, prev, offset = [], bytearray(stride), 0
+    for _y in range(height):
+        filt = raw[offset]
+        line = bytearray(raw[offset + 1:offset + 1 + stride])
+        offset += 1 + stride
+        for i in range(stride):
+            left = line[i - bpp] if i >= bpp else 0
+            up = prev[i]
+            up_left = prev[i - bpp] if i >= bpp else 0
+            if filt == 1:
+                line[i] = (line[i] + left) & 255
+            elif filt == 2:
+                line[i] = (line[i] + up) & 255
+            elif filt == 3:
+                line[i] = (line[i] + (left + up) // 2) & 255
+            elif filt == 4:
+                p = left + up - up_left
+                pa, pb, pc = abs(p - left), abs(p - up), abs(p - up_left)
+                pred = left if pa <= pb and pa <= pc else (up if pb <= pc else up_left)
+                line[i] = (line[i] + pred) & 255
+        rows.append(bytes(line))
+        prev = line
+    out = bytearray()
+    for y in range(size):
+        src = rows[min(height - 1, y * height // size)]
+        for x in range(size):
+            i = min(width - 1, x * width // size) * bpp
+            out += src[i:i + 3]
+    return size, size, bytes(out)
+
+
+def _pdf_escape(text):
+    s = str(text).encode("latin-1", "replace").decode("latin-1")
+    return s.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+
+
+def _wrap(text, width):
+    words, lines, cur = str(text).split(), [], ""
+    for word in words:
+        while len(word) > width:
+            if cur:
+                lines.append(cur)
+                cur = ""
+            lines.append(word[:width])
+            word = word[width:]
+        if len(cur) + len(word) + 1 > width:
+            lines.append(cur)
+            cur = word
+        else:
+            cur = (cur + " " + word).strip()
+    if cur or not lines:
+        lines.append(cur)
+    return lines
+
+
+def report_pdf(report):
+    """Small stdlib PDF writer: A4, paginated, branded, no silent truncation."""
+    import zlib
+    page_w, page_h, margin = 595, 842, 42
+    pages, ops = [], []
+    y = [page_h - margin]
+
+    def new_page():
+        nonlocal ops
+        if ops:
+            pages.append(ops)
+        ops = []
+        y[0] = page_h - margin
+        header()
+
+    def ensure(height):
+        if y[0] - height < margin + 18:
+            new_page()
+
+    def text(x, yy, s, size=10, bold=False, colour="0.06 0.09 0.16"):
+        font = "F2" if bold else "F1"
+        ops.append(f"BT /{font} {size} Tf {colour} rg {x:.1f} {yy:.1f} Td "
+                   f"({_pdf_escape(s)}) Tj ET")
+
+    def header():
+        ops.append("0.05 0.58 0.53 rg 0 800 595 42 re f")
+        try:
+            ops.append("q 30 0 0 30 42 806 cm /Im1 Do Q")
+        except Exception:
+            pass
+        text(80, 820, "MosLog", 16, True, "1 1 1")
+        text(80, 807, "Mo's Log Centre", 8, False, "0.85 0.95 0.93")
+        text(430, 814, f"v{VERSION}", 9, False, "1 1 1")
+        y[0] = 782
+
+    def line(s, size=10, bold=False, indent=0, colour="0.06 0.09 0.16", gap=4):
+        width = max(20, int((page_w - 2 * margin - indent) / (size * 0.52)))
+        for part in _wrap(s, width):
+            ensure(size + gap)
+            text(margin + indent, y[0], part, size, bold, colour)
+            y[0] -= size + gap
+
+    header()
+    line(report["title"], 19, True, gap=6)
+    line(f"Period: {report['period_label']}  {report['from']} to {report['to']}", 9)
+    active = {k: v for k, v in report["filters"].items() if v}
+    line("Filters: " + (", ".join(f"{k}={v}" for k, v in active.items()) or "none"), 9)
+    line(f"Generated (UTC): {report['generated_at']}", 9)
+    y[0] -= 6
+    line("Summary", 13, True, gap=6)
+    for card in report["cards"]:
+        ensure(16)
+        text(margin, y[0], str(card["label"]), 10)
+        text(page_w - margin - 90, y[0], f"{card['value']:,}", 10, True)
+        y[0] -= 16
+    for note in report["notices"]:
+        line("Notice: " + note, 9, False, colour="0.55 0.35 0.05")
+    for section in report["sections"]:
+        y[0] -= 8
+        ensure(30)
+        line(section["title"], 13, True, gap=6)
+        if not section["rows"]:
+            line("No data for this section in the selected period.", 9,
+                 colour="0.39 0.45 0.55")
+        elif section["kind"] == "bars":
+            max_n = max(1, max(r["count"] for r in section["rows"]))
+            for r in section["rows"]:
+                ensure(17)
+                label = str(r["label"])
+                if len(label) > 42:
+                    label = label[:39] + "..."
+                text(margin, y[0], label, 9)
+                bar_x, bar_w = margin + 215, 205
+                ops.append(f"0.90 0.93 0.95 rg {bar_x} {y[0] - 2:.1f} {bar_w} 9 re f")
+                ops.append(f"0.05 0.58 0.53 rg {bar_x} {y[0] - 2:.1f} "
+                           f"{max(2, bar_w * r['count'] / max_n):.1f} 9 re f")
+                text(bar_x + bar_w + 8, y[0], f"{r['count']:,}", 9, True)
+                y[0] -= 17
+        else:
+            cols = section["columns"]
+            weights = []
+            for i, col in enumerate(cols):
+                longest = max([len(str(col))] + [len(str(r[i])) for r in section["rows"][:50]])
+                weights.append(min(46, max(8, longest)))
+            total_w = page_w - 2 * margin
+            widths = [total_w * w / sum(weights) for w in weights]
+            ensure(18)
+            x = margin
+            for i, col in enumerate(cols):
+                text(x, y[0], str(col)[:int(widths[i] / 4.6)], 8, True,
+                     "0.39 0.45 0.55")
+                x += widths[i]
+            y[0] -= 6
+            ops.append(f"0.85 0.88 0.91 RG {margin} {y[0]:.1f} m "
+                       f"{page_w - margin} {y[0]:.1f} l S")
+            y[0] -= 12
+            for row in section["rows"]:
+                wrapped = [_wrap(str(row[i]), max(6, int(widths[i] / 4.4)))
+                           for i in range(len(cols))]
+                height = max(len(w) for w in wrapped) * 11 + 4
+                ensure(height)
+                x = margin
+                for i, cell_lines in enumerate(wrapped):
+                    for j, part in enumerate(cell_lines):
+                        text(x, y[0] - j * 11, part, 8.5)
+                    x += widths[i]
+                y[0] -= height
+        if section.get("note"):
+            line("Note: " + section["note"], 8.5, colour="0.39 0.45 0.55")
+    if ops:
+        pages.append(ops)
+    # Assemble objects: 1 catalog, 2 pages, 3/4 fonts, 5 image, then page/content pairs.
+    icon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icon.png")
+    try:
+        thumb = _png_rgb_thumbnail(icon_path)
+    except Exception:
+        thumb = None
+    objects = []
+    objects.append(b"<< /Type /Catalog /Pages 2 0 R >>")
+    kids = " ".join(f"{6 + i * 2} 0 R" for i in range(len(pages)))
+    objects.append(f"<< /Type /Pages /Kids [{kids}] /Count {len(pages)} >>".encode())
+    objects.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    objects.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>")
+    if thumb:
+        w, h, rgb = thumb
+        stream = zlib.compress(rgb)
+        objects.append(f"<< /Type /XObject /Subtype /Image /Width {w} /Height {h} "
+                       f"/ColorSpace /DeviceRGB /BitsPerComponent 8 "
+                       f"/Filter /FlateDecode /Length {len(stream)} >>".encode()
+                       + b"\nstream\n" + stream + b"\nendstream")
+    else:
+        objects.append(b"<< /Type /XObject /Subtype /Image /Width 1 /Height 1 "
+                       b"/ColorSpace /DeviceRGB /BitsPerComponent 8 /Length 3 >>"
+                       b"\nstream\n\x0d\x94\x88\nendstream")
+    for i, page_ops in enumerate(pages):
+        footer = (f"BT /F1 8 Tf 0.39 0.45 0.55 rg {margin} 26 Td "
+                  f"(MosLog report - page {i + 1} of {len(pages)}) Tj ET")
+        content = ("\n".join(page_ops + [footer])).encode("latin-1", "replace")
+        stream = zlib.compress(content)
+        objects.append(
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {page_w} {page_h}] "
+            f"/Resources << /Font << /F1 3 0 R /F2 4 0 R >> "
+            f"/XObject << /Im1 5 0 R >> >> /Contents {7 + i * 2} 0 R >>".encode())
+        objects.append(f"<< /Length {len(stream)} /Filter /FlateDecode >>".encode()
+                       + b"\nstream\n" + stream + b"\nendstream")
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for i, obj in enumerate(objects, 1):
+        offsets.append(len(out))
+        out += f"{i} 0 obj\n".encode() + obj + b"\nendobj\n"
+    xref = len(out)
+    out += f"xref\n0 {len(objects) + 1}\n".encode()
+    out += b"0000000000 65535 f \n"
+    for off in offsets:
+        out += f"{off:010d} 00000 n \n".encode()
+    out += (f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\n"
+            f"startxref\n{xref}\n%%EOF\n").encode()
+    return bytes(out)
+
+
+def next_report_run(schedule, from_ts=None):
+    t = from_ts or now_ts()
+    if schedule == "daily":
+        return t + 86400
+    if schedule == "weekly":
+        return t + 7 * 86400
+    return 0
+
+
+def run_due_reports(c):
+    """Generate due scheduled reports in-app. Email delivery stays off."""
+    ran = 0
+    for d in c.execute("SELECT * FROM report_definitions WHERE enabled=1 "
+                       "AND schedule IN ('daily','weekly') AND next_run_at>0 AND next_run_at<=?",
+                       (now_ts(),)).fetchall():
+        params = json.loads(d["params"] or "{}")
+        params["template"] = d["template"]
+        report = build_report(c, params)
+        c.execute("INSERT INTO report_runs(definition_id,template,params,format,status,"
+                  "event_count,created_by,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                  (d["id"], d["template"], json.dumps(params), "scheduled", "generated",
+                   report["event_count"], "scheduler", now_ts()))
+        c.execute("UPDATE report_definitions SET last_run_at=?, next_run_at=? WHERE id=?",
+                  (now_ts(), next_report_run(d["schedule"]), d["id"]))
+        audit(c, "scheduler", "report_generated", d["name"])
+        ran += 1
+    return ran
+
+
+def report_scheduler_thread():
+    while True:
+        time.sleep(300)
+        try:
+            with _db_lock, connect() as c:
+                run_due_reports(c)
+        except Exception:
+            pass
+
+
 # ------------------------------------------------------------------ auth
 def hash_password(password, salt=None):
     salt = salt or secrets.token_bytes(16)
@@ -755,6 +1626,295 @@ def check_password(password, stored):
 
 
 # ------------------------------------------------------------------ HTTP
+# ------------------------------------------------------- index probes
+# GROUP BY over a 24h window forces a table lookup per event (severity,
+# category, host... are not in the ts index), which read gigabytes from
+# disk on a million-event DB. Counting index ranges instead is index-only:
+# (ts), (severity,ts), (category,ts), (host,ts) and (program,ts) indexes
+# answer these counts by scanning compact index entries sequentially.
+def _probe_count(c, index, where, args):
+    return c.execute(f"SELECT COUNT(*) FROM events INDEXED BY {index} WHERE {where}",
+                     args).fetchone()[0]
+
+
+def _count_ts(c, ts_from, ts_to=None):
+    if ts_to is None:
+        return _probe_count(c, "idx_events_ts", "ts>=?", (ts_from,))
+    return _probe_count(c, "idx_events_ts", "ts>=? AND ts<=?", (ts_from, ts_to))
+
+
+def _count_severity(c, severity, ts_from, ts_to=None):
+    if ts_to is None:
+        return _probe_count(c, "idx_events_sev_ts", "severity=? AND ts>=?",
+                            (severity, ts_from))
+    return _probe_count(c, "idx_events_sev_ts",
+                        "severity=? AND ts>=? AND ts<=?", (severity, ts_from, ts_to))
+
+
+def _count_errors(c, ts_from, ts_to=None):
+    return sum(_count_severity(c, sev, ts_from, ts_to) for sev in range(4))
+
+
+def _distinct_values(c, column, index, limit=201):
+    return [r[0] for r in c.execute(
+        f"SELECT DISTINCT {column} FROM events INDEXED BY {index} "
+        f"ORDER BY {column} LIMIT ?", (limit,))]
+
+
+def _top_by_dimension(c, column, index, ts_from, ts_to=None, limit=10):
+    """Top values of host/program/category/source_ip via index probes."""
+    if column == "host":
+        values = [r[0] for r in c.execute(
+            "SELECT source FROM seen_sources ORDER BY event_count DESC LIMIT 201")]
+        if "" not in values:
+            values.append("")
+    else:
+        values = _distinct_values(c, column, index)
+    if len(values) > 200:
+        # Too many distinct values to probe; fall back to GROUP BY.
+        clause = "ts>=?" + (" AND ts<=?" if ts_to is not None else "")
+        args = (ts_from,) if ts_to is None else (ts_from, ts_to)
+        rows = c.execute(
+            f"SELECT {column}, COUNT(*) n FROM events WHERE {clause} "
+            f"GROUP BY {column} ORDER BY n DESC LIMIT ?", args + (limit,)).fetchall()
+        return [(r[0], r[1]) for r in rows]
+    out = []
+    for value in values:
+        if ts_to is None:
+            n = _probe_count(c, index, f"{column}=? AND ts>=?", (value, ts_from))
+        else:
+            n = _probe_count(c, index, f"{column}=? AND ts>=? AND ts<=?",
+                             (value, ts_from, ts_to))
+        if n:
+            out.append((value, n))
+    out.sort(key=lambda x: (-x[1], str(x[0])))
+    return out[:limit]
+
+
+def build_summary_report_fast(c, params, ts_from, ts_to, period_label, notices):
+    """Unfiltered summary report via index probes (accurate, no table scans)."""
+    total = _count_ts(c, ts_from, ts_to)
+    errors = _count_errors(c, ts_from, ts_to)
+    warnings = _count_severity(c, 4, ts_from, ts_to)
+    host_counts = _top_by_dimension(c, "host", "idx_events_host_ts",
+                                    ts_from, ts_to, limit=100000)
+    sources = len(host_counts)
+    alerts = c.execute("SELECT COUNT(*) FROM alerts WHERE created_at>=? AND created_at<=?",
+                       (ts_from, ts_to)).fetchone()[0]
+    open_alerts = c.execute("SELECT COUNT(*) FROM alerts WHERE status='open'").fetchone()[0]
+    cards = [
+        {"label": "Events in period", "value": total},
+        {"label": "Errors (error and above)", "value": errors},
+        {"label": "Warnings", "value": warnings},
+        {"label": "Distinct hosts", "value": sources},
+        {"label": "Alerts in period", "value": alerts},
+        {"label": "Open alerts now", "value": open_alerts},
+    ]
+    sections = []
+
+    def bars(title, rows, note=""):
+        sections.append({"title": title, "kind": "bars", "rows": rows, "note": note})
+
+    def table(title, columns, rows, note=""):
+        sections.append({"title": title, "kind": "table", "columns": columns,
+                         "rows": rows, "note": note})
+
+    if total == 0:
+        notices = notices + ["No events matched this period and filters."]
+    cat_counts = _top_by_dimension(c, "category", "idx_events_cat_ts",
+                                   ts_from, ts_to, limit=REPORT_TOP_LIMIT)
+    bars("Events by stream",
+         [{"label": v or "(unknown)", "count": n} for v, n in cat_counts])
+    bars("Top sources",
+         [{"label": v or "(unknown)", "count": n} for v, n in host_counts[:10]],
+         f"Showing top 10 of {sources} groups." if sources > 10 else "")
+    bars("Events by severity",
+         [{"label": SEVERITIES[sev],
+           "count": _count_severity(c, sev, ts_from, ts_to)} for sev in range(8)])
+    span = max(60, ts_to - ts_from)
+    for bucket, fmt in ((3600, "%m-%d %H:00"), (86400, "%Y-%m-%d"),
+                        (7 * 86400, "%Y-%m-%d")):
+        if span / bucket <= 60:
+            break
+    trend_rows = []
+    for i in range(int(span // bucket) + 1):
+        b_from = ts_from + i * bucket
+        b_to = min(ts_to, b_from + bucket - 0.001)
+        if b_from > ts_to:
+            break
+        label = datetime.fromtimestamp(b_from, timezone.utc).strftime(fmt)
+        trend_rows.append([label, _count_ts(c, b_from, b_to),
+                           _count_errors(c, b_from, b_to),
+                           _count_severity(c, 4, b_from, b_to)])
+    table("Volume trend", ["Bucket (UTC)", "Events", "Errors", "Warnings"], trend_rows)
+    notable = []
+    for sev in range(5):
+        notable.extend(c.execute(
+            "SELECT * FROM events INDEXED BY idx_events_sev_ts "
+            "WHERE severity=? AND ts>=? AND ts<=? ORDER BY ts DESC LIMIT ?",
+            (sev, ts_from, ts_to, REPORT_EVENT_LIMIT + 1)).fetchall())
+    notable.sort(key=lambda r: (r["severity"], -r["ts"]))
+    truncated = len(notable) > REPORT_EVENT_LIMIT
+    evts = [event_dict(r) for r in notable[:REPORT_EVENT_LIMIT]]
+    table("Notable events", ["Time (UTC)", "Severity", "Host", "Program", "Message"],
+          [[e["time"], e["severity_name"], e["host"] or e["source_ip"],
+            e["program"], e["message"][:300]] for e in evts],
+          f"Showing {len(evts)} notable events (most severe first); "
+          "more matched but are not listed." if truncated else "")
+    filters = {k: str(params.get(k, "") or "") for k in
+               ("category", "host", "program", "max_severity", "q")}
+    return {
+        "template": "summary", "title": "Daily / period summary",
+        "period_label": period_label,
+        "from": iso(ts_from)[:19] + "Z", "to": iso(ts_to)[:19] + "Z",
+        "generated_at": iso(now_ts())[:19] + "Z",
+        "filters": filters, "cards": cards, "sections": sections,
+        "notices": notices, "event_count": total, "version": VERSION,
+    }
+
+
+# ------------------------------------------------------------- aggregates
+def compute_stats(c):
+    """24h stats via index-only count probes (cached by cached_stats)."""
+    t = now_ts()
+    day = t - 86400
+    counters = counter_values(c)
+    dropped = sum(v for k, v in counters.items() if k.startswith("dropped"))
+    bucket = 3600
+    start = int(t // bucket) * bucket - 23 * bucket
+    volume = []
+    for i in range(24):
+        b = start + i * bucket
+        volume.append({"bucket": b,
+                       "count": _count_ts(c, b, b + bucket - 0.001),
+                       "errors": _count_errors(c, b, b + bucket - 0.001)})
+    streams = [{"category": v, "count": n, "per_min": round(n / 60, 1)}
+               for v, n in _top_by_dimension(c, "category", "idx_events_cat_ts",
+                                             t - 3600, limit=50)]
+    top = []
+    for host, n in _top_by_dimension(c, "host", "idx_events_host_ts", day, limit=8):
+        row = c.execute("SELECT source_ip FROM events INDEXED BY idx_events_host_ts "
+                        "WHERE host=? ORDER BY ts DESC LIMIT 1", (host,)).fetchone()
+        top.append({"host": host, "source_ip": row[0] if row else "", "count": n})
+    last_row = c.execute("SELECT received_at FROM events ORDER BY id DESC LIMIT 1").fetchone()
+    last = last_row[0] if last_row else None
+    return {
+        "per_min": _count_ts(c, t - 60),
+        "today": _count_ts(c, day),
+        "errors_today": _count_errors(c, day),
+        "open_alerts": c.execute("SELECT COUNT(*) FROM alerts WHERE status='open'").fetchone()[0],
+        "storage_mb": db_size_mb(),
+        "retention_days": int(get_setting(c, "retention_days") or 30),
+        "volume": volume, "streams": streams, "top_sources": top,
+        "dropped": dropped, "queued": _ingest_queue.qsize(),
+        "collector_healthy": bool(last and t - last < 3600) or _ingest_queue.qsize() > 0,
+        "counters": counters,
+    }
+
+def _placeholder_stats():
+    return {"per_min": 0, "today": 0, "errors_today": 0, "open_alerts": 0,
+            "storage_mb": db_size_mb(), "retention_days": 30,
+            "volume": [{"bucket": 0, "count": 0, "errors": 0}] * 24,
+            "streams": [], "top_sources": [], "dropped": 0,
+            "queued": _ingest_queue.qsize(), "collector_healthy": False,
+            "counters": {}}
+
+
+def cached_stats():
+    return _aggregate_get("stats", STATS_CACHE_TTL,
+                          lambda: _compute_readonly(compute_stats),
+                          _placeholder_stats())
+
+
+def compute_streams(c):
+    since = now_ts() - 3600
+    rows = c.execute("SELECT category, COUNT(*) n, SUM(severity<=3) errors, "
+                     "COUNT(DISTINCT host) sources FROM events WHERE ts>=? "
+                     "GROUP BY category ORDER BY n DESC", (since,)).fetchall()
+    return {"streams": [
+        {"category": r[0], "count": r[1], "per_min": round(r[1] / 60, 1),
+         "errors": r[2] or 0, "sources": r[3]} for r in rows]}
+
+
+def cached_streams():
+    return _aggregate_get("streams", STREAMS_CACHE_TTL,
+                          lambda: _compute_readonly(compute_streams),
+                          {"streams": []})
+
+
+def compute_dashboard(c, minutes=1440):
+    since = now_ts() - minutes * 60
+    severities = [{"severity": sev, "severity_name": SEVERITIES[sev],
+                   "count": _count_severity(c, sev, since)} for sev in range(8)]
+    severities = [row for row in severities if row["count"]]
+    return {
+        "top_sources": [{"host": v, "count": n} for v, n in
+                        _top_by_dimension(c, "host", "idx_events_host_ts", since)],
+        "top_programs": [{"program": v, "count": n} for v, n in
+                         _top_by_dimension(c, "program", "idx_events_prog_ts", since)],
+        "severities": severities,
+        "streams": [{"category": v, "count": n} for v, n in
+                    _top_by_dimension(c, "category", "idx_events_cat_ts", since,
+                                      limit=50)]}
+
+def cached_dashboard(minutes=1440):
+    minutes = max(1, min(43200, int(minutes or 1440)))
+    return _aggregate_get(
+        f"dashboard:{minutes}", DASHBOARD_CACHE_TTL,
+        lambda: _compute_readonly(lambda c: compute_dashboard(c, minutes)),
+        {"top_sources": [], "top_programs": [], "severities": [], "streams": []})
+
+
+def _report_cache_key(params):
+    keys = ("template", "preset", "from", "to", "category", "host",
+            "program", "max_severity", "q")
+    norm = {k: str(params.get(k, "") or "") for k in keys}
+    if not norm["template"]:
+        norm["template"] = "summary"
+    if not norm["from"] and not norm["preset"]:
+        norm["preset"] = "24h"
+    return "report:" + json.dumps(norm, sort_keys=True)
+
+
+def _placeholder_report(params):
+    template = str(params.get("template", "summary") or "summary")
+    return {"template": template, "title": "Generating report…",
+            "period_label": "", "from": "", "to": "", "generated_at": "",
+            "filters": {}, "cards": [], "sections": [], "notices": [],
+            "event_count": 0, "version": VERSION, "refreshing": True}
+
+
+def cached_report(params):
+    params = dict(params or {})
+    return _aggregate_get(
+        _report_cache_key(params), REPORT_CACHE_TTL,
+        lambda: _compute_readonly(lambda c: build_report(c, params)),
+        _placeholder_report(params))
+
+
+def prewarm_aggregates():
+    """Warm the expensive aggregates sequentially after startup.
+
+    Runs in its own thread; requests meanwhile serve placeholders/stale
+    values instantly instead of queueing behind 24h scans.
+    """
+    jobs = [
+        ("stats", STATS_CACHE_TTL, lambda: _compute_readonly(compute_stats)),
+        ("dashboard:1440", DASHBOARD_CACHE_TTL,
+         lambda: _compute_readonly(lambda c: compute_dashboard(c, 1440))),
+        ("streams", STREAMS_CACHE_TTL, lambda: _compute_readonly(compute_streams)),
+    ]
+    for key, ttl, producer in jobs:
+        with _aggregate_lock:
+            entry = _aggregate_entry(key)
+            if entry["value"] is not None and time.time() - entry["at"] < ttl:
+                continue
+            if entry["refreshing"]:
+                continue
+            entry["refreshing"] = True
+        _aggregate_refresh(key, producer, ttl)
+
+
 AUTH_CSS = """
 /* MosSuite design tokens — shared with MosNIC (frontend/src/index.css). */
 :root{--mosnic-bg:#0f172a;--mosnic-surface:#1e293b;--mosnic-surface-muted:#16233a;
@@ -871,10 +2031,160 @@ class Handler(BaseHTTPRequestHandler):
     def do_DELETE(self):
         self.route()
 
+    def retention_run(self):
+        """Manual cleanup: auth under the lock, retention outside it."""
+        self.body_json()  # consume the request body
+        with _db_lock:
+            c = connect()
+            try:
+                user = self.require_user(c, admin=True)
+                if not user:
+                    return
+                username = user["username"]
+            finally:
+                c.close()
+        deleted = run_retention()
+        with _db_lock:
+            c = connect()
+            try:
+                audit(c, username, "retention_run", f"deleted={deleted}")
+                c.commit()
+            finally:
+                c.close()
+        return self.send_json(200, {"deleted": deleted})
+
+    def _record_report_run(self, username, template, params, fmt, event_count):
+        with _db_lock:
+            c = connect()
+            try:
+                c.execute("INSERT INTO report_runs(definition_id,template,params,format,"
+                          "status,event_count,created_by,created_at) "
+                          "VALUES(NULL,?,?,?,?,?,?,?)",
+                          (template, json.dumps(params), fmt, "generated",
+                           event_count, username, now_ts()))
+                audit(c, username,
+                      "report_generated" if fmt == "preview" else "report_exported",
+                      template if fmt == "preview" else f"{template}.{fmt}")
+                c.commit()
+            finally:
+                c.close()
+
+    def report_preview(self):
+        """Build the report on a read-only snapshot, outside _db_lock.
+
+        Report aggregations over a large database can take a while; holding
+        the global lock for them starved ingest and every other page.
+        """
+        d = self.body_json()
+        c = connect_readonly(timeout=5)
+        try:
+            user = self.require_user(c)
+            if not user:
+                return
+            username = user["username"]
+        finally:
+            c.close()
+        report = cached_report(d)
+        if report.get("refreshing") and not report.get("_cache", {}).get("generated_at"):
+            return self.send_json(202, report)
+        self._record_report_run(username, report["template"], d, "preview",
+                                report["event_count"])
+        return self.send_json(200, report)
+
+    def report_export(self, params):
+        fmt = params.get("format", "pdf")
+        c = connect_readonly(timeout=5)
+        try:
+            user = self.require_user(c)
+            if not user:
+                return
+            if fmt not in ("pdf", "csv"):
+                return self.send_json(400, {"error": "Report export format must be pdf or csv"})
+            username = user["username"]
+            report = _aggregate_peek(_report_cache_key(params), 60)
+            if report is None:
+                report = build_report(c, params)
+                _aggregate_store(_report_cache_key(params), report)
+        finally:
+            c.close()
+        self._record_report_run(username, report["template"], params, fmt,
+                                report["event_count"])
+        stamp = datetime.fromtimestamp(now_ts(), timezone.utc).strftime("%Y%m%d-%H%M")
+        filename = f"moslog-{report['template']}-{stamp}.{fmt}"
+        if fmt == "csv":
+            return self.send_bytes(200, report_csv(report), "text/csv",
+                                   {"Content-Disposition": f"attachment; filename={filename}"})
+        return self.send_bytes(200, report_pdf(report), "application/pdf",
+                               {"Content-Disposition": f"attachment; filename={filename}"})
+
+    def events_export(self, params):
+        c = connect_readonly(timeout=5)
+        try:
+            user = self.require_user(c)
+            if not user:
+                return
+            username = user["username"]
+            total, events = search_events(
+                c, q=params.get("q", ""), minutes=int(params.get("minutes", 60)),
+                category=params.get("category", "All"), limit=200, offset=0)
+        finally:
+            c.close()
+        with _db_lock:
+            c = connect()
+            try:
+                audit(c, username, "export", params.get("format", "json"))
+                c.commit()
+            finally:
+                c.close()
+        if params.get("format") == "csv":
+            out = io.StringIO()
+            writer = csv.writer(out)
+            writer.writerow(["id", "time", "host", "source_ip", "severity", "program",
+                             "category", "message", "raw"])
+            for e in events:
+                writer.writerow([e["id"], e["time"], e["host"], e["source_ip"],
+                                 e["severity_name"], e["program"], e["category"],
+                                 e["message"], e["raw"]])
+            return self.send_bytes(200, out.getvalue(), "text/csv",
+                                   {"Content-Disposition": "attachment; filename=moslog-export.csv"})
+        return self.send_bytes(200, json.dumps({"total": total, "events": events}, indent=2),
+                               "application/json",
+                               {"Content-Disposition": "attachment; filename=moslog-export.json"})
+
     def route(self):
         parsed = urlparse(self.path)
         path, params = parsed.path, {k: v[0] for k, v in parse_qs(parsed.query).items()}
         try:
+            # Fast paths that must never queue behind _db_lock (retention /
+            # writer batches): health, icon, and the read-only GET pages.
+            if self.command == "GET" and path == "/healthz":
+                return self.send_json(200, health_payload())
+            if self.command == "GET" and path == "/icon.png":
+                return self.dispatch(None, path, params)
+            if self.command == "GET" and path in ("/", "/index.html", "/login", "/setup"):
+                c = connect_readonly()
+                try:
+                    return self.dispatch(c, path, params)
+                finally:
+                    c.close()
+            if self.command == "POST" and path == "/api/retention/run":
+                return self.retention_run()
+            if self.command == "POST" and path == "/api/reports/preview":
+                return self.report_preview()
+            if self.command == "GET" and path == "/api/reports/export":
+                return self.report_export(params)
+            if self.command == "GET" and path == "/api/export":
+                return self.events_export(params)
+            if self.command == "GET" and path.startswith("/api/"):
+                # Read-only API GETs (search, stats, dashboard, lists) run on
+                # a WAL snapshot without _db_lock, so a slow aggregation
+                # cannot starve ingest or the rest of the UI. Writes still
+                # take the lock below.
+                c = connect_readonly(timeout=5)
+                try:
+                    return self.dispatch(c, path, params)
+                finally:
+                    c.close()
             with _db_lock, connect() as c:
                 self.dispatch(c, path, params)
         except BrokenPipeError:
@@ -887,10 +2197,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def dispatch(self, c, path, params):
         if path == "/healthz":
-            total = c.execute("SELECT COUNT(*) FROM events").fetchone()[0]
-            return self.send_json(200, {"status": "ok", "version": VERSION, "events": total,
-                                        "queued": _ingest_queue.qsize(),
-                                        "uptime_s": int(now_ts() - _started)})
+            return self.send_json(200, health_payload())
         if path == "/icon.png":
             icon = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icon.png")
             with open(icon, "rb") as fh:
@@ -995,7 +2302,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(200, {"username": user["username"], "role": user["role"],
                                         "csrf": user["csrf"], "version": VERSION})
         if path == "/api/stats":
-            return self.send_json(200, self.stats(c))
+            return self.send_json(200, cached_stats())
         if path == "/api/events":
             total, events = search_events(
                 c, q=params.get("q", ""), minutes=int(params.get("minutes", 60)),
@@ -1009,29 +2316,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(404, {"error": "Event not found"})
             return self.send_json(200, event_dict(row))
         if path == "/api/streams":
-            since = now_ts() - 3600
-            rows = c.execute("SELECT category, COUNT(*) n, SUM(severity<=3) errors, "
-                             "COUNT(DISTINCT host) sources FROM events WHERE ts>=? "
-                             "GROUP BY category ORDER BY n DESC", (since,)).fetchall()
-            return self.send_json(200, {"streams": [
-                {"category": r[0], "count": r[1], "per_min": round(r[1] / 60, 1),
-                 "errors": r[2] or 0, "sources": r[3]} for r in rows]})
+            return self.send_json(200, cached_streams())
         if path == "/api/dashboard":
-            since = now_ts() - int(params.get("minutes", 1440)) * 60
-            def top(sql):
-                return [dict(r) for r in c.execute(sql, (since,)).fetchall()]
-            severities = top("SELECT severity, COUNT(*) count FROM events WHERE ts>=? "
-                             "GROUP BY severity ORDER BY severity")
-            for s in severities:
-                s["severity_name"] = SEVERITIES[s["severity"]]
-            return self.send_json(200, {
-                "top_sources": top("SELECT host, COUNT(*) count FROM events WHERE ts>=? "
-                                   "GROUP BY host ORDER BY count DESC LIMIT 10"),
-                "top_programs": top("SELECT program, COUNT(*) count FROM events WHERE ts>=? "
-                                    "GROUP BY program ORDER BY count DESC LIMIT 10"),
-                "severities": severities,
-                "streams": top("SELECT category, COUNT(*) count FROM events WHERE ts>=? "
-                               "GROUP BY category ORDER BY count DESC")})
+            return self.send_json(200, cached_dashboard(params.get("minutes", 1440)))
         if path == "/api/alerts":
             alerts = [dict(r) for r in c.execute(
                 "SELECT * FROM alerts ORDER BY created_at DESC LIMIT 100")]
@@ -1129,12 +2416,6 @@ class Handler(BaseHTTPRequestHandler):
                 cfg.pop("ingest_token", None)
             return self.send_json(200, {"settings": cfg, "storage_mb": db_size_mb(),
                                         "version": VERSION})
-        if path == "/api/retention/run" and self.command == "POST":
-            if user["role"] != "admin":
-                return self.send_json(403, {"error": "Admin role required"})
-            deleted = run_retention(c)
-            audit(c, user["username"], "retention_run", f"deleted={deleted}")
-            return self.send_json(200, {"deleted": deleted})
         if path == "/api/users":
             if user["role"] != "admin":
                 return self.send_json(403, {"error": "Admin role required"})
@@ -1161,69 +2442,77 @@ class Handler(BaseHTTPRequestHandler):
             rows = [dict(r) for r in c.execute(
                 "SELECT * FROM audit ORDER BY ts DESC LIMIT 100")]
             return self.send_json(200, {"audit": rows})
-        if path == "/api/export":
-            total, events = search_events(
-                c, q=params.get("q", ""), minutes=int(params.get("minutes", 60)),
-                category=params.get("category", "All"), limit=200, offset=0)
-            audit(c, user["username"], "export", params.get("format", "json"))
-            if params.get("format") == "csv":
-                out = io.StringIO()
-                writer = csv.writer(out)
-                writer.writerow(["id", "time", "host", "source_ip", "severity", "program",
-                                 "category", "message", "raw"])
-                for e in events:
-                    writer.writerow([e["id"], e["time"], e["host"], e["source_ip"],
-                                     e["severity_name"], e["program"], e["category"],
-                                     e["message"], e["raw"]])
-                return self.send_bytes(200, out.getvalue(), "text/csv",
-                                       {"Content-Disposition": "attachment; filename=moslog-export.csv"})
-            return self.send_bytes(200, json.dumps({"total": total, "events": events}, indent=2),
-                                   "application/json",
-                                   {"Content-Disposition": "attachment; filename=moslog-export.json"})
+        if path == "/api/reports/templates":
+            return self.send_json(200, {"templates": REPORT_TEMPLATES,
+                                        "presets": list(REPORT_PRESETS),
+                                        "email_enabled": get_setting(c, "report_email_enabled") == "true"})
+        if path == "/api/reports/definitions":
+            if self.command == "POST":
+                d = self.body_json()
+                schedule = str(d.get("schedule", "none"))
+                if schedule not in ("none", "daily", "weekly"):
+                    schedule = "none"
+                if schedule != "none" and not can_manage_schedule(user):
+                    return self.send_json(403, {"error": "Admin role required to schedule reports"})
+                template = str(d.get("template", "summary"))
+                if template not in {t["id"] for t in REPORT_TEMPLATES}:
+                    template = "summary"
+                cur = c.execute(
+                    "INSERT INTO report_definitions(name,template,params,schedule,enabled,"
+                    "created_by,created_at,next_run_at) VALUES(?,?,?,?,1,?,?,?)",
+                    (str(d.get("name", "Report"))[:120], template,
+                     json.dumps(d.get("params", {})), schedule, user["username"], now_ts(),
+                     next_report_run(schedule)))
+                audit(c, user["username"], "report_definition_saved", d.get("name", ""))
+                return self.send_json(201, {"id": cur.lastrowid})
+            rows = [dict(r) for r in c.execute(
+                "SELECT * FROM report_definitions ORDER BY created_at DESC LIMIT 100")]
+            for r in rows:
+                r["params"] = json.loads(r["params"] or "{}")
+            return self.send_json(200, {"definitions": rows})
+        m = re.match(r"^/api/reports/definitions/(\d+)$", path)
+        if m and self.command in ("PUT", "DELETE"):
+            row = c.execute("SELECT * FROM report_definitions WHERE id=?",
+                            (int(m.group(1)),)).fetchone()
+            if not row:
+                return self.send_json(404, {"error": "Report definition not found"})
+            if row["created_by"] != user["username"] and user["role"] != "admin":
+                return self.send_json(403, {"error": "Only the owner or an admin can change this report"})
+            if self.command == "DELETE":
+                c.execute("DELETE FROM report_definitions WHERE id=?", (int(m.group(1)),))
+                audit(c, user["username"], "report_definition_deleted", row["name"])
+                return self.send_json(200, {"ok": True})
+            d = self.body_json()
+            schedule = str(d.get("schedule", row["schedule"]))
+            if schedule not in ("none", "daily", "weekly"):
+                schedule = "none"
+            if schedule != row["schedule"] and not can_manage_schedule(user):
+                return self.send_json(403, {"error": "Admin role required to schedule reports"})
+            c.execute("UPDATE report_definitions SET name=?, schedule=?, enabled=?, next_run_at=? "
+                      "WHERE id=?",
+                      (str(d.get("name", row["name"]))[:120], schedule,
+                       1 if d.get("enabled", row["enabled"]) else 0,
+                       next_report_run(schedule) if schedule != "none" else 0,
+                       int(m.group(1))))
+            audit(c, user["username"], "report_definition_updated", row["name"])
+            return self.send_json(200, {"ok": True})
+        if path == "/api/reports/runs":
+            rows = [dict(r) for r in c.execute(
+                "SELECT id,definition_id,template,format,status,event_count,created_by,created_at "
+                "FROM report_runs ORDER BY created_at DESC LIMIT 100")]
+            return self.send_json(200, {"runs": rows})
         return self.send_json(404, {"error": "Not found"})
 
     def stats(self, c):
-        t = now_ts()
-        day = t - 86400
-        counters = counter_values(c)
-        dropped = sum(v for k, v in counters.items() if k.startswith("dropped"))
-        volume = []
-        bucket = 3600
-        start = int(day // bucket) * bucket
-        rows = {int(r[0]): (r[1], r[2] or 0) for r in c.execute(
-            "SELECT CAST(ts/3600 AS INTEGER)*3600 b, COUNT(*), SUM(severity<=3) FROM events "
-            "WHERE ts>=? GROUP BY b", (day,))}
-        for i in range(24):
-            b = start + i * bucket
-            count, errors = rows.get(b, (0, 0))
-            volume.append({"bucket": b, "count": count, "errors": errors})
-        streams = [{"category": r[0], "count": r[1], "per_min": round(r[1] / 60, 1)}
-                   for r in c.execute("SELECT category, COUNT(*) FROM events WHERE ts>=? "
-                                      "GROUP BY category ORDER BY COUNT(*) DESC", (t - 3600,))]
-        top = [dict(r) for r in c.execute(
-            "SELECT host, source_ip, COUNT(*) count FROM events WHERE ts>=? "
-            "GROUP BY host, source_ip ORDER BY count DESC LIMIT 8", (day,))]
-        last = c.execute("SELECT MAX(received_at) FROM events").fetchone()[0]
-        return {
-            "per_min": c.execute("SELECT COUNT(*) FROM events WHERE ts>=?", (t - 60,)).fetchone()[0],
-            "today": c.execute("SELECT COUNT(*) FROM events WHERE ts>=?", (day,)).fetchone()[0],
-            "errors_today": c.execute("SELECT COUNT(*) FROM events WHERE ts>=? AND severity<=3",
-                                      (day,)).fetchone()[0],
-            "open_alerts": c.execute("SELECT COUNT(*) FROM alerts WHERE status='open'").fetchone()[0],
-            "storage_mb": db_size_mb(),
-            "retention_days": int(get_setting(c, "retention_days") or 30),
-            "volume": volume, "streams": streams, "top_sources": top,
-            "dropped": dropped, "queued": _ingest_queue.qsize(),
-            "collector_healthy": bool(last and t - last < 3600) or _ingest_queue.qsize() > 0,
-            "counters": counters,
-        }
-
+        return compute_stats(c)
 
 def main():
     init_db()
     threading.Thread(target=writer_thread, daemon=True).start()
     threading.Thread(target=ingest_server, daemon=True).start()
     threading.Thread(target=retention_thread, daemon=True).start()
+    threading.Thread(target=report_scheduler_thread, daemon=True).start()
+    threading.Thread(target=prewarm_aggregates, daemon=True).start()
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     print(f"MosLog {VERSION} listening on {HOST}:{PORT}, ingest {INGEST_HOST}:{INGEST_PORT}",
           flush=True)

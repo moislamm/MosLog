@@ -83,7 +83,7 @@ html[data-theme="daylight"] .health{background:var(--card);border-color:var(--li
 .row:first-of-type{border-top:0}.row span{color:var(--muted)}.on{color:var(--accent);font-weight:900}
 table{width:100%;border-collapse:collapse;font-size:13px}th,td{text-align:left;padding:8px;border-bottom:1px solid var(--line)}th{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.06em}
 label{display:block;font-size:12px;color:var(--muted);margin:10px 0 4px}
-input[type=text],input[type=password],input[type=number],select,textarea{width:100%;border:1px solid var(--line);background:var(--mosnic-surface-muted);color:var(--ink);border-radius:10px;padding:10px}
+input[type=text],input[type=password],input[type=number],input[type=datetime-local],select,textarea{width:100%;border:1px solid var(--line);background:var(--mosnic-surface-muted);color:var(--ink);border-radius:10px;padding:10px}
 .formgrid{display:grid;grid-template-columns:1fr 1fr;gap:12px}.actions{display:flex;gap:8px;margin-top:13px;flex-wrap:wrap}
 .small{font-size:12px;color:var(--muted)}.mono{font-family:ui-monospace,Menlo,monospace}
 .pager{display:flex;gap:8px;align-items:center;margin-top:12px}
@@ -114,27 +114,46 @@ input[type=text],input[type=password],input[type=number],select,textarea{width:1
 const $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let me=null, section='Search', cat='All', live=true, offset=0, selectedId=null, timer=null;
-const sections=['Search','Streams','Alerts','Dashboards','Inputs','Parsers','Retention','Settings'];
-async function api(path,opts={}){const r=await fetch(path,{headers:{'Content-Type':'application/json','X-CSRF':me?.csrf||''},...opts});
+let statsCache=null, statsAt=0, statsPromise=null;
+const sections=['Search','Streams','Alerts','Dashboards','Reports','Inputs','Parsers','Retention','Settings'];
+async function api(path,opts={},timeoutMs=30000){const ctl=new AbortController();
+ const to=setTimeout(()=>ctl.abort(),timeoutMs);
+ try{const r=await fetch(path,{headers:{'Content-Type':'application/json','X-CSRF':me?.csrf||''},signal:ctl.signal,...opts});
  if(r.status===401){location.href='/login';throw new Error('auth')} const d=await r.json().catch(()=>({}));
  if(!r.ok)throw new Error(d.error||r.status); return d}
+ catch(e){if(e.name==='AbortError')throw new Error('Request timed out — server busy, retrying…');throw e}
+ finally{clearTimeout(to)}}
+async function getStats(){
+ if(statsCache&&Date.now()-statsAt<25000)return statsCache;
+ if(statsPromise)return statsPromise;
+ statsPromise=api('/api/stats',{},15000).then(s=>{
+  if(s._cache?.generated_at){statsCache=s;statsAt=Date.now()} return s})
+  .finally(()=>{statsPromise=null});
+ return statsPromise}
 function setTheme(t){document.documentElement.dataset.theme=t;localStorage.setItem('moslog-theme',t);
  $$('#themes button').forEach(b=>b.classList.toggle('active',b.dataset.theme===t))}
 $$('#themes button').forEach(b=>b.onclick=()=>setTheme(b.dataset.theme));
 setTheme(localStorage.getItem('moslog-theme')||'midnight-teal');
 function nav(alerts=0){$('#nav').innerHTML=sections.map(s=>`<button data-s="${s}" class="${s===section?'active':''}">${s}${s==='Alerts'&&alerts?`<span class="badge">${alerts}</span>`:''}</button>`).join('');
  $$('#nav button').forEach(b=>b.onclick=()=>{section=b.dataset.s;offset=0;render()})}
-async function chrome(){const s=await api('/api/stats');nav(s.open_alerts);
- $('#streams').innerHTML=s.streams.map(x=>`<div class="stream"><span><i class="dot"></i>${esc(x.category)}</span><span>${x.per_min}/m</span></div>`).join('')||'<div class="stream">No streams yet</div>';
- $('#health').innerHTML=`<b>Collector ${s.collector_healthy?'healthy':'waiting'}</b><br>rsyslog UDP/TCP on 5514. ${s.dropped} dropped, ${s.queued} queued.`;
- return s}
+async function chrome(){
+ if(!statsCache){$('#streams').innerHTML='<div class="stream">Loading streams…</div>';
+  $('#health').innerHTML='Loading collector status…'}
+ try{const s=await getStats();
+  if(!s._cache?.generated_at){setTimeout(()=>chrome().catch(()=>{}),3000);return s}
+  nav(s.open_alerts);
+  $('#streams').innerHTML=s.streams.map(x=>`<div class="stream"><span><i class="dot"></i>${esc(x.category)}</span><span>${x.per_min}/m</span></div>`).join('')||'<div class="stream">No streams yet</div>';
+  $('#health').innerHTML=`<b>Collector ${s.collector_healthy?'healthy':'waiting'}</b><br>rsyslog UDP/TCP on 5514. ${s.dropped} dropped, ${s.queued} queued.`;
+  return s}catch(e){$('#health').innerHTML='Stats unavailable — retrying…';
+  setTimeout(()=>chrome().catch(()=>{}),5000)}}
 function sevClass(n){return n<=3?'err':n===4?'warn':'info'}
 async function render(){clearInterval(timer);$('#title').textContent=section==='Search'?'Log search':section;nav();
- try{await chrome()}catch(e){}
+ chrome().catch(()=>{});
  if(section==='Search')return searchView();
  if(section==='Streams')return streamsView();
  if(section==='Alerts')return alertsView();
  if(section==='Dashboards')return dashView();
+ if(section==='Reports')return reportsView();
  if(section==='Inputs')return inputsView();
  if(section==='Parsers')return parsersView();
  if(section==='Retention')return retentionView();
@@ -145,15 +164,15 @@ async function searchView(){
  <div class="querybar"><input class="query" id="q" placeholder='severity:<=4 host:fw-01 "failed password"' value="${esc(localStorage.getItem('moslog-q')||'')}">
  <select class="range" id="range"><option value="15">Last 15 min</option><option value="60" selected>Last hour</option><option value="1440">Last 24 hours</option><option value="10080">Last 7 days</option><option value="43200">Last 30 days</option></select>
  <button class="btn" id="live"></button><button class="btn2" id="go">Search</button></div>
- <div class="chips" id="chips"></div><section class="stats" id="stats"></section>
+ <div class="chips" id="chips"></div><section class="stats" id="stats"><div class="stat"><span>Statistics</span><strong>…</strong><small>loading</small></div></section>
  <section class="grid"><div>
-  <div class="panel"><div class="head"><h2>Event volume</h2><span>Errors highlighted</span></div><div class="chart" id="chart"></div><div class="axis"><span>Earlier</span><span>Now</span></div></div>
-  <div class="panel"><div class="head"><h2>Events</h2><span id="count"></span></div><div class="events" id="events"></div>
+  <div class="panel"><div class="head"><h2>Event volume</h2><span>Errors highlighted</span></div><div class="chart" id="chart"><p class="small">Loading volume…</p></div><div class="axis"><span>Earlier</span><span>Now</span></div></div>
+  <div class="panel"><div class="head"><h2>Events</h2><span id="count"></span></div><div class="events" id="events"><p class="small">Loading events…</p></div>
   <div class="pager"><button class="chip" id="prev">Previous</button><button class="chip" id="next">Next</button>
   <button class="chip" id="save">Save search</button><button class="chip" id="csv">Export CSV</button><button class="chip" id="json">Export JSON</button></div></div>
  </div><div><div class="panel" id="detail"><p class="small">Select an event.</p></div>
- <div class="panel"><div class="head"><h2>Top sources</h2><span>Selected range</span></div><div class="rank" id="tops"></div></div>
- <div class="panel"><div class="head"><h2>Saved searches</h2></div><div id="saved"></div></div></div></section>`;
+ <div class="panel"><div class="head"><h2>Top sources</h2><span>Selected range</span></div><div class="rank" id="tops"><p class="small">Loading…</p></div></div>
+ <div class="panel"><div class="head"><h2>Saved searches</h2></div><div id="saved"><p class="small">Loading…</p></div></div></div></section>`;
  const cats=['All','Errors','Firewall','Auth','Network','Servers'];
  const drawChips=()=>{$('#chips').innerHTML=cats.map(c=>`<button class="chip ${c===cat?'active':''}" data-c="${c}">${c}</button>`).join('');
   $$('#chips button').forEach(b=>b.onclick=()=>{cat=b.dataset.c;offset=0;drawChips();load()})};
@@ -168,30 +187,45 @@ async function searchView(){
  const exp=f=>{location.href=`/api/export?format=${f}&q=${encodeURIComponent($('#q').value)}&minutes=${$('#range').value}&category=${encodeURIComponent(cat)}`};
  $('#csv').onclick=()=>exp('csv');$('#json').onclick=()=>exp('json');
  drawChips();drawLive();
- async function load(){
-  localStorage.setItem('moslog-q',$('#q').value);
-  const mins=$('#range').value,q=encodeURIComponent($('#q').value);
-  const [s,d]=await Promise.all([api('/api/stats'),api(`/api/events?q=${q}&minutes=${mins}&category=${encodeURIComponent(cat)}&limit=50&offset=${offset}`)]);
+ function drawStats(s){
   $('#stats').innerHTML=`
    <div class="stat good"><span>Ingest rate</span><strong>${s.per_min.toLocaleString()}</strong><small>messages / min</small></div>
    <div class="stat"><span>Events today</span><strong>${s.today.toLocaleString()}</strong><small>indexed locally</small></div>
    <div class="stat warn"><span>Errors today</span><strong>${s.errors_today.toLocaleString()}</strong><small>severity ≤ error</small></div>
    <div class="stat warn"><span>Active alerts</span><strong>${s.open_alerts}</strong><small>open</small></div>
-   <div class="stat"><span>Storage</span><strong>${s.storage_mb.toFixed(1)} MB</strong><small>${s.retention_days}-day retention</small></div>`;
+   <div class="stat"><span>Storage</span><strong>${s.storage_mb.toFixed(1)} MB</strong><small>${s.retention_days}-day retention${s._cache?.refreshing?' · updating':''}</small></div>`;
   const max=Math.max(1,...s.volume.map(v=>v.count));
   $('#chart').innerHTML=s.volume.map(v=>`<div class="bar ${v.errors?'err':''}" title="${v.count} events, ${v.errors} errors" style="height:${Math.max(3,v.count/max*100)}%"></div>`).join('');
-  $('#count').textContent=`${d.total.toLocaleString()} matching · showing ${d.events.length}`;
-  $('#events').innerHTML=d.events.map(e=>`<button class="event ${e.id===selectedId?'selected':''}" data-id="${e.id}">
-   <span class="time">${esc(e.time.slice(11,19))} ${esc(e.time.slice(0,10))}</span><span class="sev ${sevClass(e.severity)}">${esc(e.severity_name)}</span>
-   <span class="source">${esc(e.host||e.source_ip)}</span><span class="msg">${esc(e.message)}</span></button>`).join('')||'<p class="small">No events match. Send syslog to UDP/TCP 5514 or widen the range.</p>';
-  $$('#events .event').forEach(el=>el.onclick=()=>detail(+el.dataset.id));
   const tmax=Math.max(1,...s.top_sources.map(x=>x.count));
-  $('#tops').innerHTML=s.top_sources.map(x=>`<div class="rankrow"><b>${esc(x.host||x.source_ip||'unknown')}</b><span>${x.count.toLocaleString()}</span><div class="meter"><i style="width:${x.count/tmax*100}%"></i></div></div>`).join('')||'<p class="small">No sources yet.</p>';
-  const saved=await api('/api/saved');
-  $('#saved').innerHTML=saved.searches.map(x=>`<div class="row"><div><b>${esc(x.name)}</b><br><span class="mono">${esc(x.query||'(all)')}</span></div><button class="chip" data-q="${esc(x.query)}" data-r="${x.range_minutes}">Run</button></div>`).join('')||'<p class="small">None saved.</p>';
-  $$('#saved button').forEach(b=>b.onclick=()=>{$('#q').value=b.dataset.q;$('#range').value=b.dataset.r;offset=0;load()});
-  if(d.events.length&&!selectedId)detail(d.events[0].id);
- }
+  $('#tops').innerHTML=s.top_sources.map(x=>`<div class="rankrow"><b>${esc(x.host||x.source_ip||'unknown')}</b><span>${x.count.toLocaleString()}</span><div class="meter"><i style="width:${x.count/tmax*100}%"></i></div></div>`).join('')||'<p class="small">No sources yet.</p>'}
+ async function loadStats(){
+  try{const s=await getStats();
+   if(section!=='Search'||!$('#stats'))return;
+   if(!s._cache?.generated_at){
+    $('#stats').innerHTML='<div class="stat"><span>Statistics</span><strong>…</strong><small>computing in background</small></div>';
+    setTimeout(()=>{if(section==='Search')loadStats()},3000);return}
+   drawStats(s)}catch(e){if($('#stats'))$('#stats').innerHTML=
+    `<div class="stat warn"><span>Statistics</span><strong>!</strong><small>${esc(e.message)}</small></div>`;
+   setTimeout(()=>{if(section==='Search')loadStats()},5000)}}
+ async function loadEvents(){
+  localStorage.setItem('moslog-q',$('#q').value);
+  const mins=$('#range').value,q=encodeURIComponent($('#q').value);
+  try{const d=await api(`/api/events?q=${q}&minutes=${mins}&category=${encodeURIComponent(cat)}&limit=50&offset=${offset}`,{},30000);
+   if(section!=='Search'||!$('#events'))return;
+   $('#count').textContent=`${d.total.toLocaleString()} matching · showing ${d.events.length}`;
+   $('#events').innerHTML=d.events.map(e=>`<button class="event ${e.id===selectedId?'selected':''}" data-id="${e.id}">
+    <span class="time">${esc(e.time.slice(11,19))} ${esc(e.time.slice(0,10))}</span><span class="sev ${sevClass(e.severity)}">${esc(e.severity_name)}</span>
+    <span class="source">${esc(e.host||e.source_ip)}</span><span class="msg">${esc(e.message)}</span></button>`).join('')||'<p class="small">No events match. Send syslog to UDP/TCP 5514 or widen the range.</p>';
+   $$('#events .event').forEach(el=>el.onclick=()=>detail(+el.dataset.id));
+   if(d.events.length&&!selectedId)detail(d.events[0].id);
+  }catch(e){if($('#events'))$('#events').innerHTML=`<p class="small">${esc(e.message)}</p>`}}
+ async function loadSaved(){
+  try{const saved=await api('/api/saved',{},15000);
+   if(!$('#saved'))return;
+   $('#saved').innerHTML=saved.searches.map(x=>`<div class="row"><div><b>${esc(x.name)}</b><br><span class="mono">${esc(x.query||'(all)')}</span></div><button class="chip" data-q="${esc(x.query)}" data-r="${x.range_minutes}">Run</button></div>`).join('')||'<p class="small">None saved.</p>';
+   $$('#saved button').forEach(b=>b.onclick=()=>{$('#q').value=b.dataset.q;$('#range').value=b.dataset.r;offset=0;loadEvents()});
+  }catch(e){if($('#saved'))$('#saved').innerHTML='<p class="small">Saved searches unavailable.</p>'}}
+ function load(){loadEvents();loadStats();loadSaved()}
  async function detail(id){selectedId=id;const e=await api('/api/events/'+id);
   $$('#events .event').forEach(el=>el.classList.toggle('selected',+el.dataset.id===id));
   const f={time:e.time,host:e.host,source_ip:e.source_ip,program:e.program,facility:e.facility_name,severity:e.severity_name,stream:e.category,transport:e.transport,...e.fields};
@@ -201,10 +235,12 @@ async function searchView(){
    <div class="actions"><button class="btn2" id="mkalert">Create alert from event</button></div>`;
   $('#mkalert').onclick=async()=>{await api('/api/rules',{method:'POST',body:JSON.stringify({name:'Alert: '+(e.program||e.host||'event'),kind:'custom',pattern:e.message.slice(0,60),category:e.category,max_severity:e.severity,threshold:5,window_minutes:5})});alert('Alert rule created')};
  }
- await load();
- timer=setInterval(()=>{if(live&&section==='Search')load().catch(()=>{})},4000);
+ load();
+ timer=setInterval(()=>{if(live&&section==='Search'){loadEvents();if(Date.now()-statsAt>30000)loadStats()}},5000);
 }
-async function streamsView(){const d=await api('/api/streams');
+async function streamsView(){$('#view').innerHTML='<div class="panel"><p class="small">Loading streams…</p></div>';
+ const d=await api('/api/streams',{},15000);
+ if(d._cache&&!d._cache.generated_at){setTimeout(()=>{if(section==='Streams')streamsView()},3000);return}
  $('#view').innerHTML=`<div class="panel"><div class="head"><h2>Streams</h2><span>Last hour</span></div>
  <table><tr><th>Stream</th><th>Events</th><th>Per min</th><th>Errors</th><th>Sources</th><th></th></tr>
  ${d.streams.map(s=>`<tr><td><b>${esc(s.category)}</b></td><td>${s.count}</td><td>${s.per_min}</td><td>${s.errors}</td><td>${s.sources}</td><td><button class="chip" data-c="${esc(s.category)}">Open</button></td></tr>`).join('')}</table></div>`;
@@ -224,11 +260,101 @@ async function alertsView(){const d=await api('/api/alerts');
  $$('[data-ack]').forEach(b=>b.onclick=async()=>{await api('/api/alerts/'+b.dataset.ack+'/ack',{method:'POST',body:'{}'});render()});
  $$('[data-rule]').forEach(b=>b.onclick=async()=>{await api('/api/rules/'+b.dataset.rule,{method:'PUT',body:JSON.stringify({enabled:b.dataset.on!=='1'})});render()});
  $('#addr').onclick=async()=>{await api('/api/rules',{method:'POST',body:JSON.stringify({name:$('#rn').value,kind:'custom',pattern:$('#rp').value,threshold:+$('#rt').value,window_minutes:+$('#rw').value})});render()}}
-async function dashView(){const d=await api('/api/dashboard?minutes=1440');
+async function dashView(){$('#view').innerHTML='<div class="panel"><p class="small">Loading dashboard…</p></div>';
+ const d=await api('/api/dashboard?minutes=1440',{},15000);
+ if(d._cache&&!d._cache.generated_at){setTimeout(()=>{if(section==='Dashboards')dashView()},3000);return}
  const list=(title,rows,key)=>`<div class="panel"><div class="head"><h2>${title}</h2><span>24 hours</span></div><div class="rank">
  ${rows.map(x=>`<div class="rankrow"><b>${esc(x[key]||'unknown')}</b><span>${x.count}</span><div class="meter"><i style="width:${x.count/Math.max(1,...rows.map(y=>y.count))*100}%"></i></div></div>`).join('')||'<p class="small">No data.</p>'}</div></div>`;
  $('#view').innerHTML=`<section class="grid"><div>${list('Top sources',d.top_sources,'host')}${list('Top programs',d.top_programs,'program')}</div>
  <div>${list('Severities',d.severities,'severity_name')}${list('Streams',d.streams,'category')}</div></section>`}
+async function reportsView(){
+ const t=await api('/api/reports/templates');
+ $('#view').innerHTML=`
+ <div class="panel"><div class="head"><h2>Reports</h2><span>PDF / CSV · email delivery off</span></div>
+ <div class="formgrid">
+  <div><label>Template</label><select id="rt">${t.templates.map(x=>`<option value="${x.id}">${esc(x.name)}</option>`).join('')}</select>
+  <p class="small" id="rdesc"></p></div>
+  <div><label>Period</label><select id="rpreset"><option value="1h">Last hour</option>
+   <option value="24h" selected>Last 24 hours</option><option value="7d">Last 7 days</option>
+   <option value="30d">Last 30 days</option><option value="custom">Custom range</option></select></div>
+  <div id="rfromwrap" style="display:none"><label>From</label><input type="datetime-local" id="rfrom"></div>
+  <div id="rtowrap" style="display:none"><label>To</label><input type="datetime-local" id="rto"></div>
+  <div><label>Stream / category</label><select id="rcat"><option>All</option><option>Errors</option>
+   <option>Firewall</option><option>Auth</option><option>Network</option><option>Servers</option></select></div>
+  <div><label>Severity at or above</label><select id="rsev"><option value="">Any severity</option>
+   <option value="3">Error and above</option><option value="4">Warning and above</option>
+   <option value="6">Info and above</option></select></div>
+  <div><label>Host / source contains</label><input type="text" id="rhost"></div>
+  <div><label>Program contains</label><input type="text" id="rprog"></div>
+ </div>
+ <label>Query (MosLog syntax, e.g. severity:&lt;=4 "failed password")</label>
+ <input type="text" id="rq" class="mono">
+ <div class="actions"><button class="btn2" id="rpreview">Preview report</button>
+ <button class="chip" id="rpdf">Download PDF</button><button class="chip" id="rcsv">Download CSV</button></div>
+ <p class="small" id="rmsg"></p></div>
+ <div id="rresult"></div>
+ <div class="panel"><div class="head"><h2>Saved report definitions</h2>
+ <span>${me.role==='admin'?'Scheduling available':'Viewers can save; scheduling is admin-only'}</span></div>
+ <div class="formgrid"><div><label>Name</label><input type="text" id="rdname"></div>
+ <div><label>Schedule (generated in-app, no email)</label><select id="rdsched">
+  <option value="none">No schedule</option><option value="daily">Daily</option>
+  <option value="weekly">Weekly</option></select></div></div>
+ <div class="actions"><button class="btn2" id="rdsave">Save current report</button></div>
+ <div id="rdefs"></div></div>
+ <div class="panel"><div class="head"><h2>Run history</h2></div><div id="rruns"></div></div>`;
+ const desc=()=>{$('#rdesc').textContent=t.templates.find(x=>x.id===$('#rt').value)?.description||''};
+ $('#rt').onchange=desc;desc();
+ $('#rpreset').onchange=()=>{const c=$('#rpreset').value==='custom';
+  $('#rfromwrap').style.display=c?'':'none';$('#rtowrap').style.display=c?'':'none'};
+ const params=()=>{const p={template:$('#rt').value,category:$('#rcat').value,
+   host:$('#rhost').value,program:$('#rprog').value,max_severity:$('#rsev').value,q:$('#rq').value};
+  if($('#rpreset').value==='custom'){p.from=$('#rfrom').value;p.to=$('#rto').value}
+  else p.preset=$('#rpreset').value;return p};
+ const renderReport=r=>{
+  const bars=rows=>{const max=Math.max(1,...rows.map(x=>x.count));
+   return `<div class="rank">${rows.map(x=>`<div class="rankrow"><b>${esc(x.label)}</b><span>${x.count.toLocaleString()}</span><div class="meter"><i style="width:${x.count/max*100}%"></i></div></div>`).join('')||'<p class="small">No data.</p>'}</div>`};
+  const table=s=>s.rows.length?`<div style="overflow-x:auto"><table><tr>${s.columns.map(c=>`<th>${esc(c)}</th>`).join('')}</tr>
+   ${s.rows.map(row=>`<tr>${row.map(v=>`<td>${esc(v)}</td>`).join('')}</tr>`).join('')}</table></div>`:'<p class="small">No data.</p>';
+  $('#rresult').innerHTML=`<div class="panel"><div class="head"><h2>${esc(r.title)}</h2>
+   <span>${esc(r.period_label)} · ${esc(r.from)} → ${esc(r.to)}</span></div>
+   <section class="stats">${r.cards.map(c=>`<div class="stat"><span>${esc(c.label)}</span><strong>${c.value.toLocaleString()}</strong></div>`).join('')}</section>
+   ${r.notices.map(n=>`<p class="small">⚠ ${esc(n)}</p>`).join('')}
+   ${r.event_count===0?'<p class="small">No events matched this period and filters.</p>':''}</div>
+   ${r.sections.map(s=>`<div class="panel"><div class="head"><h2>${esc(s.title)}</h2></div>
+    ${s.kind==='bars'?bars(s.rows):table(s)}${s.note?`<p class="small">${esc(s.note)}</p>`:''}</div>`).join('')}`};
+ $('#rpreview').onclick=async()=>{try{$('#rmsg').textContent='Generating…';
+   let r=await api('/api/reports/preview',{method:'POST',body:JSON.stringify(params())},30000);
+   for(let i=0;r.refreshing&&i<60;i++){$('#rmsg').textContent='Generating in background…';
+    await new Promise(res=>setTimeout(res,2000));
+    r=await api('/api/reports/preview',{method:'POST',body:JSON.stringify(params())},30000)}
+   if(r.refreshing)throw new Error('Report still generating — try again shortly.');
+   renderReport(r);$('#rmsg').textContent='';loadDefs()}catch(e){$('#rmsg').textContent=e.message}};
+ const download=f=>{const q=new URLSearchParams({...params(),format:f});
+  location.href='/api/reports/export?'+q.toString()};
+ $('#rpdf').onclick=()=>download('pdf');$('#rcsv').onclick=()=>download('csv');
+ async function loadDefs(){
+  const [d,runs]=await Promise.all([api('/api/reports/definitions'),api('/api/reports/runs')]);
+  $('#rdefs').innerHTML=d.definitions.map(x=>`<div class="row"><div><b>${esc(x.name)}</b><br>
+   <span>${esc(x.template)} · schedule ${esc(x.schedule)} · by ${esc(x.created_by)}</span></div>
+   <span><button class="chip" data-run="${x.id}">Run</button>
+   <button class="chip" data-del="${x.id}">Delete</button></span></div>`).join('')
+   ||'<p class="small">No saved definitions yet.</p>';
+  $$('#rdefs [data-run]').forEach(b=>b.onclick=async()=>{
+   const def=d.definitions.find(x=>x.id==b.dataset.run);
+   renderReport(await api('/api/reports/preview',{method:'POST',
+    body:JSON.stringify({...def.params,template:def.template})}));loadDefs()});
+  $$('#rdefs [data-del]').forEach(b=>b.onclick=async()=>{
+   await api('/api/reports/definitions/'+b.dataset.del,{method:'DELETE'});loadDefs()});
+  $('#rruns').innerHTML=runs.runs.map(x=>`<div class="row"><div><b>${esc(x.template)}</b>
+   <span> · ${esc(x.format)} · ${x.event_count} events · by ${esc(x.created_by)}</span></div>
+   <span>${new Date(x.created_at*1000).toLocaleString()}</span></div>`).join('')
+   ||'<p class="small">No report runs yet.</p>'}
+ $('#rdsave').onclick=async()=>{try{await api('/api/reports/definitions',{method:'POST',
+   body:JSON.stringify({name:$('#rdname').value||'Report',template:$('#rt').value,
+    params:params(),schedule:$('#rdsched').value})});loadDefs()}
+  catch(e){$('#rmsg').textContent=e.message}};
+ loadDefs();
+}
 async function inputsView(){const d=await api('/api/inputs');
  $('#view').innerHTML=`<div class="panel"><div class="head"><h2>Inputs</h2><span>rsyslog collector</span></div>
  <table><tr><th>Input</th><th>Endpoint</th><th>Status</th><th>Received</th></tr>
@@ -237,7 +363,7 @@ async function inputsView(){const d=await api('/api/inputs');
  ${me.role==='admin'?`<p class="small">HTTP JSON ingest token (admin only): <span class="mono">${esc(d.ingest_token)}</span></p>
  <div class="actions"><button class="chip" id="rotate">Rotate token</button></div>`:''}
  <div class="raw">rsyslog sender:  *.* action(type="omfwd" target="moslog.example.com" port="5514" protocol="tcp")
-traditional:    *.* @@moslog.example.com:5514   (TCP)   or   *.* @moslog.example.com:5514   (UDP)</div></div>`;
+traditional:    *.* @@5514   (TCP)   or   *.* @5514   (UDP)</div></div>`;
  const r=$('#rotate');if(r)r.onclick=async()=>{await api('/api/inputs/rotate-token',{method:'POST',body:'{}'});render()}}
 async function parsersView(){const d=await api('/api/parsers');
  $('#view').innerHTML=`<div class="panel"><div class="head"><h2>Parsers</h2><span>Raw message always preserved</span></div>
